@@ -109,6 +109,10 @@ jobs:
           # A teammate's Claude reads /customers (/api/customers-agent, /mcp/customers) with this key.
           # Optional: until app-secrets has it, those routes refuse everyone.
           secret_ref_optional CUSTOMERS_AGENT_KEY customers-agent-key
+          # Fellowship reminders (29 Nov 2026): email through Azure Communication Services (the key the alert
+          # CronJobs use), and the shared secret the reminders CronJob sends with each tick.
+          secret_ref_optional ACS_CONNECTION_STRING acs-email-connection-string
+          secret_ref_optional FELLOWSHIP_REMINDER_TOKEN fellowship-reminder-token
           secret_audit
 
       - name: Two replicas across nodes, with a PDB
@@ -126,6 +130,16 @@ jobs:
           # restart after a minute without an answer.
           kubectl patch deployment/${{ env.APP_NAME }} -n studojo --type=strategic -p \
             '{"spec":{"template":{"spec":{"containers":[{"name":"${{ env.APP_NAME }}","resources":{"requests":{"cpu":"100m"}},"livenessProbe":{"timeoutSeconds":10,"failureThreshold":6},"readinessProbe":{"timeoutSeconds":5}}]}}}}'
+
+      - name: Fellowship reminders timer
+        run: |
+          # Calls /api/fellowship-reminders/tick every two minutes; the switch on /fellowship-program/reminders
+          # decides whether anything is sent. Only once app-secrets holds its token.
+          if [ -n "$(kubectl -n studojo get secret app-secrets -o jsonpath='{.data.fellowship-reminder-token}')" ]; then
+            kubectl apply -f k8s/fellowship-reminders-tick.yaml
+          else
+            echo "::warning::app-secrets/fellowship-reminder-token missing; reminders timer not applied"
+          fi
 
       - name: Deploy to Kubernetes
         run: |

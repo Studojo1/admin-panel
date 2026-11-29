@@ -42,6 +42,12 @@ export const ALLOWLIST = {
       mustContain: "process.env.FELLOWSHIP_AGENT_KEY",
     },
   },
+  "api.fellowship-reminders-tick.tsx": {
+    action: {
+      reason: "in-cluster CronJob tick for the fellowship reminders; authenticated by the FELLOWSHIP_REMINDER_TOKEN shared secret, not a user login",
+      mustContain: 'tokenOk(request.headers.get("x-reminder-token"))',
+    },
+  },
   "api.ops-alerts.tsx": {
     action: {
       reason: "in-cluster CronJob ingest; authenticated by the ALERT_INGEST_TOKEN shared secret, not a user login",

@@ -13,5 +13,8 @@ const pool = new Pool({
 
 export const db = drizzle(pool);
 
+/** The pool itself, for the few places that need one connection for a while (an advisory lock). */
+export { pool };
+
 export default db;
 

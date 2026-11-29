@@ -1,0 +1,589 @@
+// FELLOWSHIP REMINDERS (29 Nov 2026): the founder's own design, built as given. Pure: no database, no network, so
+// scripts/fellowship-reminders.test.mjs can check every rule. The sending and the database are in
+// fellowship-reminders.server.ts.
+//
+// For the founder and Vanshika (the team):
+//  - A fellow sends their own version of a post for approval: both are emailed at once. If nobody has approved it
+//    or kept the original 12 hours after Vanshika's email, the founder is emailed again.
+//  - Safety net, every day at 10 am: posts due in the next 2 days that aren't approved yet (Vanshika).
+//  - Saturday 10 am: the fellows who still need posts for next week, with counts (Vanshika only).
+//  - Sunday 6 pm: the deadline for next week's posts, and anyone still missing (Vanshika only).
+//  - 9 am after each posting day: who had a post due yesterday and who posted (the founder only). They reply
+//    "send reminder" and the fellows who missed it are emailed.
+//  - Sunday 6 pm: the one message for the fellows' WhatsApp group, for one of them to paste. WhatsApp lets no
+//    system post into a group it didn't create.
+//  - 9 pm on posting days: who still hasn't posted, with the WhatsApp message to send each of them by hand. The
+//    founder: never through career-agent's WhatsApp number.
+// For fellows: one email at 10 am on a posting day, only to those whose post isn't up, one at a time with 4 to 6
+// minutes between any two. A friend of the team gets nothing (FRIEND_NOTE in fellowship.server.ts).
+// Nothing is sent until the founder switches the page to Test (every email to the test address) or Live.
+
+export type Mode = "off" | "test" | "live";
+export type Audience = "team" | "fellows";
+export type Kind =
+  | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
+  | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed";
+
+export interface Person { key: string; name: string; email: string }
+/**
+ * The founder and Vanshika. Their addresses live in the database (fellowship_reminder_settings), not here: this
+ * repository is public.
+ */
+export interface Team { pranav: Person; vanshika: Person }
+export const teamOf = (pranavEmail: string, vanshikaEmail: string): Team => ({
+  pranav: { key: "pranav", name: "Pranav", email: pranavEmail },
+  vanshika: { key: "vanshika", name: "Vanshika", email: vanshikaEmail },
+});
+
+export const PAGE_BASE = "https://studojo.com/fellowship-growth/";
+export const CALENDAR_URL = "https://admin.studojo.com/fellowship-program/calendar";
+/** Fellows' replies land with the team. */
+export const FELLOW_REPLY_TO = "info@studojo.com";
+/** The founder's reply to the daily report lands in the inbox the server reads (studojo@gmail.com). */
+export const REPORT_REPLY_TO = "studojo@gmail.com";
+
+/** Times of day, in minutes after midnight India time. */
+export const AT = {
+  report: 9 * 60, // 9 am
+  fellowEmail: 10 * 60, // 10 am
+  safetyNet: 10 * 60,
+  saturday: 10 * 60,
+  sunday: 18 * 60, // 6 pm
+  whatsapp: 21 * 60, // 9 pm
+} as const;
+/** How long after its time a job still runs, if the server was down at the time. */
+const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150 } as const;
+/** Minutes between any two fellow emails: a random gap in this range. */
+export const GAP = { min: 4, max: 6 } as const;
+/** Hours after Vanshika's approval email before the founder hears again. */
+export const ESCALATE_HOURS = 12;
+
+// ---------------------------------------------------------------- India time (UTC+5:30, no daylight saving)
+const IST_MS = 330 * 60000;
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+export const DOWS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const DOWL = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+export function ist(now: Date): { date: string; dow: number; minutes: number } {
+  const d = new Date(now.getTime() + IST_MS);
+  return { date: d.toISOString().slice(0, 10), dow: d.getUTCDay(), minutes: d.getUTCHours() * 60 + d.getUTCMinutes() };
+}
+/** The moment `minutes` after midnight India time on `date`. */
+export const istAt = (date: string, minutes: number) => new Date(Date.parse(`${date}T00:00:00Z`) - IST_MS + minutes * 60000);
+export function addDays(date: string, n: number) {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+export const dowOf = (date: string) => new Date(`${date}T00:00:00Z`).getUTCDay();
+/** "Mon 30 Nov" */
+export function dayLabel(date: string) {
+  const d = new Date(`${date}T00:00:00Z`);
+  return `${DOWS[d.getUTCDay()]} ${d.getUTCDate()} ${MON[d.getUTCMonth()]}`;
+}
+/** "Monday 30 November"-style, short month: "Monday 30 Nov" */
+const longDay = (date: string) => { const d = new Date(`${date}T00:00:00Z`); return `${DOWL[d.getUTCDay()]} ${d.getUTCDate()} ${MON[d.getUTCMonth()]}`; };
+/** "10:05 am" India time */
+export function timeLabel(t: Date | string) {
+  const d = new Date(new Date(t).getTime() + IST_MS);
+  const h = d.getUTCHours(), m = d.getUTCMinutes();
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, "0")} ${h < 12 ? "am" : "pm"}`;
+}
+export const isPostingDay = (date: string, postingDays: string[]) => postingDays.includes(DOWS[dowOf(date)]);
+/** The Monday that starts next week: Saturday gives the Monday after it, Sunday gives tomorrow. */
+export function nextMonday(today: string) {
+  const dow = dowOf(today);
+  return addDays(today, dow === 0 ? 1 : 8 - dow);
+}
+
+// ---------------------------------------------------------------- the data a tick sees
+export interface FellowRow {
+  id: number; name: string; email: string | null; whatsapp: string | null; slug: string | null;
+  /** A friend of the team, not a fellow: no reminders. */
+  friend: boolean;
+  /** Their own plan's posts a week, or the programme's. */
+  postsPerWeek: number;
+}
+export interface PostRow {
+  id: number; creatorId: number; title: string; due: string;
+  /** ready, posted or blocked */
+  status: string;
+  postUrl: string | null; rewriteBody: string | null; rewriteAt: string | null;
+}
+export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string }
+export interface LogRow {
+  key: string; kind: Kind; status: string; creatorId: number | null;
+  scheduledFor: string | null; sentAt: string | null; createdAt: string; meta: Record<string, unknown> | null;
+}
+export interface Snapshot {
+  now: Date;
+  team: Team;
+  postingDays: string[];
+  /** Active fellows only (friends included, marked). */
+  fellows: FellowRow[];
+  posts: PostRow[];
+  drafts: DraftRow[];
+  log: LogRow[];
+}
+
+/** "RISHABH RAJ" and "rishabh raj" both give "Rishabh". */
+export const firstName = (name: string) => {
+  const w = name.trim().split(/\s+/)[0] || name;
+  return (w === w.toUpperCase() || w === w.toLowerCase() ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : w);
+};
+export const pageUrl = (f: { slug: string | null }) => (f.slug ? PAGE_BASE + f.slug : null);
+const isUp = (p: PostRow) => p.status === "posted";
+const counts = (p: PostRow) => p.status !== "blocked";
+const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+/** Fellows (not friends) with a post due on `date`, each with that day's posts. */
+export function dueOn(s: Snapshot, date: string) {
+  return s.fellows.filter((f) => !f.friend).map((f) => ({ fellow: f, posts: s.posts.filter((p) => p.creatorId === f.id && p.due === date && counts(p)) }))
+    .filter((x) => x.posts.length > 0);
+}
+/** Of those, the ones with a post on `date` that isn't up. */
+export function notPostedOn(s: Snapshot, date: string) {
+  return dueOn(s, date).map((x) => ({ ...x, posts: x.posts.filter((p) => !isUp(p)) })).filter((x) => x.posts.length > 0);
+}
+/** Each active fellow's posts written for the week starting `monday` (approved or waiting for review) against their plan. */
+export function weekNeeds(s: Snapshot, monday: string) {
+  const end = addDays(monday, 6);
+  return s.fellows.map((f) => {
+    const inWeek = (d: string) => d >= monday && d <= end;
+    const written = s.posts.filter((p) => p.creatorId === f.id && inWeek(p.due) && counts(p)).length
+      + s.drafts.filter((d) => d.creatorId === f.id && inWeek(d.due)).length;
+    return { fellow: f, written, expected: f.postsPerWeek, missing: Math.max(0, f.postsPerWeek - written) };
+  }).sort((a, b) => b.missing - a.missing || a.fellow.name.localeCompare(b.fellow.name));
+}
+/** Drafts due today or in the next 2 days that nobody has approved. */
+export function atRisk(s: Snapshot, today: string) {
+  const until = addDays(today, 2);
+  const byId = new Map(s.fellows.map((f) => [f.id, f]));
+  return s.drafts.filter((d) => d.due >= today && d.due <= until && byId.has(d.creatorId))
+    .map((d) => ({ draft: d, fellow: byId.get(d.creatorId)! }))
+    .sort((a, b) => a.draft.due.localeCompare(b.draft.due) || a.fellow.name.localeCompare(b.fellow.name));
+}
+/** Posts holding a fellow's own version that waits for the team. */
+export function pendingVersions(s: Snapshot) {
+  const byId = new Map(s.fellows.map((f) => [f.id, f]));
+  return s.posts.filter((p) => p.rewriteBody && p.rewriteAt && byId.has(p.creatorId)).map((p) => ({ post: p, fellow: byId.get(p.creatorId)! }));
+}
+export const versionKey = (p: PostRow) => `approval:${p.id}:${Date.parse(p.rewriteAt ?? "")}`;
+
+// ---------------------------------------------------------------- what to send now
+export interface Email { subject: string; text: string }
+export interface Planned {
+  key: string; kind: Kind; audience: Audience; to: Person;
+  creatorId?: number; postId?: number;
+  /** A team email is sent in the same tick; a fellow email waits in the queue until this time. */
+  scheduledFor?: Date;
+  /** Set when there is nothing to send this time (the page still shows the check ran). */
+  skip?: string;
+  email?: Email;
+  meta?: Record<string, unknown>;
+}
+const inWindow = (minutes: number, start: number, late: number) => minutes >= start && minutes < start + late;
+
+/**
+ * Everything due at `s.now` that the log doesn't already hold. Team emails come with their text; fellow emails come
+ * as queue entries, spaced 4 to 6 minutes apart after the last fellow email already queued or sent. Their text is
+ * written when they go out (composeFellow), so a fellow who posts in the meantime gets nothing.
+ */
+export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
+  const { date: today, dow, minutes } = ist(s.now);
+  const { pranav: PRANAV, vanshika: VANSHIKA } = s.team;
+  const have = new Set(s.log.map((l) => l.key));
+  const out: Planned[] = [];
+  const add = (p: Planned) => { if (!have.has(p.key)) { have.add(p.key); out.push(p); } };
+  const byId = new Map(s.fellows.map((f) => [f.id, f]));
+
+  // A fellow's own version: both of you at once; the founder again after 12 hours with no action.
+  for (const { post, fellow } of pendingVersions(s)) {
+    const k = versionKey(post);
+    for (const who of [PRANAV, VANSHIKA]) add({ key: `${k}:${who.key}`, kind: "approval", audience: "team", to: who, creatorId: fellow.id, postId: post.id, email: composeApproval(fellow, post) });
+    const first = s.log.find((l) => l.key === `${k}:${VANSHIKA.key}` && l.status === "sent" && l.sentAt);
+    if (first && s.now.getTime() - Date.parse(first.sentAt!) >= ESCALATE_HOURS * 3600000) {
+      add({ key: `approval-12h:${post.id}:${Date.parse(post.rewriteAt!)}`, kind: "approval-12h", audience: "team", to: PRANAV, creatorId: fellow.id, postId: post.id, email: composeEscalation(fellow, post, first.sentAt!) });
+    }
+  }
+
+  if (inWindow(minutes, AT.safetyNet, LATE.safetyNet)) {
+    const items = atRisk(s, today);
+    add({ key: `safety:${today}`, kind: "safety-net", audience: "team", to: VANSHIKA, ...(items.length ? { email: composeSafetyNet(items) } : { skip: "Nothing due in the next 2 days is waiting for approval" }) });
+  }
+
+  const monday = nextMonday(today);
+  if (dow === 6 && inWindow(minutes, AT.saturday, LATE.saturday)) {
+    const short = weekNeeds(s, monday).filter((n) => n.missing > 0);
+    add({ key: `sat-need:${monday}`, kind: "sat-need", audience: "team", to: VANSHIKA, ...(short.length ? { email: composeSaturday(short, monday) } : { skip: "Every fellow's posts for next week are written" }) });
+  }
+  if (dow === 0 && inWindow(minutes, AT.sunday, LATE.sunday)) {
+    add({ key: `sun-deadline:${monday}`, kind: "sun-deadline", audience: "team", to: VANSHIKA, email: composeDeadline(weekNeeds(s, monday), monday) });
+    for (const who of [PRANAV, VANSHIKA]) add({ key: `sun-group:${monday}:${who.key}`, kind: "sun-group", audience: "team", to: who, email: composeGroupMessage(monday) });
+  }
+
+  const yesterday = addDays(today, -1);
+  if (isPostingDay(yesterday, s.postingDays) && inWindow(minutes, AT.report, LATE.report)) {
+    const items = dueOn(s, yesterday);
+    add({ key: `report:${yesterday}`, kind: "daily-report", audience: "team", to: PRANAV, meta: { reportDate: yesterday }, ...(items.length ? { email: composeReport(items, yesterday) } : { skip: `Nobody had a post due ${dayLabel(yesterday)}` }) });
+  }
+
+  const posting = isPostingDay(today, s.postingDays);
+  if (posting && inWindow(minutes, AT.whatsapp, LATE.whatsapp)) {
+    const items = notPostedOn(s, today);
+    for (const who of [PRANAV, VANSHIKA]) add({ key: `wa-list:${today}:${who.key}`, kind: "wa-list", audience: "team", to: who, ...(items.length ? { email: composeWhatsAppList(items, today) } : { skip: "Every fellow with a post today has posted" }) });
+  }
+
+  // Fellow emails, spaced after the last one queued or sent.
+  const fellowRows = s.log.filter((l) => (l.kind === "fellow-day" || l.kind === "fellow-missed") && (l.status === "queued" || l.status === "sending" || l.status === "sent"));
+  let last = Math.max(0, ...fellowRows.map((l) => Date.parse(l.scheduledFor ?? l.sentAt ?? l.createdAt)), ...fellowRows.map((l) => (l.sentAt ? Date.parse(l.sentAt) : 0)));
+  const nextSlot = () => {
+    const gap = (GAP.min + rand() * (GAP.max - GAP.min)) * 60000;
+    last = last ? Math.max(s.now.getTime(), last + gap) : s.now.getTime();
+    return new Date(last);
+  };
+  const dayPlanned = new Set<number>();
+  const queuedToday = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && (l.status === "queued" || l.status === "sending"));
+  if (posting && inWindow(minutes, AT.fellowEmail, LATE.fellowEmail)) {
+    const todo = shuffle(notPostedOn(s, today).filter((x) => x.fellow.email && !have.has(`fellow-day:${today}:${x.fellow.id}`)), rand);
+    for (const x of todo) {
+      dayPlanned.add(x.fellow.id);
+      add({ key: `fellow-day:${today}:${x.fellow.id}`, kind: "fellow-day", audience: "fellows", to: { key: `fellow-${x.fellow.id}`, name: x.fellow.name, email: x.fellow.email! }, creatorId: x.fellow.id, scheduledFor: nextSlot() });
+    }
+  }
+  // The founder's "send reminder": folded into that fellow's 10 am email when it hasn't gone yet, otherwise its own email.
+  for (const ask of openAsks(s)) {
+    const f = byId.get(ask.creatorId);
+    if (!f || f.friend || !f.email) continue;
+    const willMerge = queuedToday(f.id) || (posting && minutes < AT.fellowEmail && notPostedOn(s, today).some((x) => x.fellow.id === f.id));
+    if (willMerge) continue;
+    add({ key: `fellow-missed:${ask.reportDate}:${f.id}`, kind: "fellow-missed", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email }, creatorId: f.id, scheduledFor: nextSlot(), meta: { reportDate: ask.reportDate } });
+  }
+  return out;
+}
+
+function shuffle<T>(xs: T[], rand: () => number) {
+  const a = xs.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+/** The founder's "send reminder" replies not yet delivered: one entry per fellow and report day. Missed posts that went up since are dropped. */
+export function openAsks(s: Snapshot) {
+  const have = new Set(s.log.map((l) => l.key));
+  const out: { reportDate: string; creatorId: number }[] = [];
+  for (const l of s.log) {
+    if (l.kind !== "reminder-request" || l.status !== "received") continue;
+    const reportDate = String(l.meta?.reportDate ?? "");
+    const ids = Array.isArray(l.meta?.creatorIds) ? (l.meta!.creatorIds as unknown[]).map(Number) : [];
+    for (const id of ids) {
+      if (have.has(`fellow-missed:${reportDate}:${id}`) || out.some((o) => o.reportDate === reportDate && o.creatorId === id)) continue;
+      if (missedPosts(s, id, reportDate).length) out.push({ reportDate, creatorId: id });
+    }
+  }
+  return out;
+}
+export const missedPosts = (s: Snapshot, creatorId: number, date: string) => s.posts.filter((p) => p.creatorId === creatorId && p.due === date && counts(p) && !isUp(p));
+
+/**
+ * A fellow email as it goes out: today's posts still not up, plus any day the founder asked to be reminded of.
+ * Null when there is nothing left to remind them of (they posted in the meantime).
+ */
+export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[] } | null {
+  const f = s.fellows.find((x) => x.id === creatorId);
+  if (!f || f.friend) return null;
+  const today = ist(s.now).date;
+  const todays = kind === "fellow-day" ? missedPosts(s, f.id, today) : [];
+  const days = kind === "fellow-missed" ? (reportDate ? [reportDate] : []) : openAsks(s).filter((a) => a.creatorId === f.id).map((a) => a.reportDate);
+  const missed = days.flatMap((d) => missedPosts(s, f.id, d).map((p) => ({ day: d, post: p })));
+  if (!todays.length && !missed.length) return null;
+  const url = pageUrl(f);
+  const first = firstName(f.name);
+  const lines: string[] = [`Hi ${first},`, ""];
+  if (todays.length) {
+    lines.push(todays.length === 1 ? `Your post for today, "${todays[0].title}", is ready on your fellowship page.` : `Your ${todays.length} posts for today are ready on your fellowship page: ${todays.map((p) => `"${p.title}"`).join(" and ")}.`);
+    if (missed.length) lines.push("", `Your post for ${missed.map((m) => DOWL[dowOf(m.day)]).filter((v, i, a) => a.indexOf(v) === i).join(" and ")}, ${missed.map((m) => `"${m.post.title}"`).join(" and ")}, isn't up yet either. Please post it today as well.`);
+  } else {
+    lines.push(`Your post for ${missed.map((m) => DOWL[dowOf(m.day)]).filter((v, i, a) => a.indexOf(v) === i).join(" and ")}, ${missed.map((m) => `"${m.post.title}"`).join(" and ")}, isn't up on LinkedIn yet. It's still on your fellowship page.`);
+  }
+  if (url) lines.push("", url);
+  lines.push("", "Copy it, post it on LinkedIn, then paste the post's link on your page so we know it's up. If you've already posted it, just paste the link.", "", "Team Studojo");
+  const subject = todays.length ? (todays.length === 1 ? "Your post for today" : "Your posts for today") : (missed.length === 1 ? `Your post for ${DOWL[dowOf(missed[0].day)]} isn't up yet` : "Your posts that aren't up yet");
+  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missed.map((m) => m.day))] : [] };
+}
+
+// ---------------------------------------------------------------- the team's emails
+const nameOf = (f: FellowRow) => `${f.name}${f.friend ? " (friend)" : ""}`;
+
+export function composeApproval(f: FellowRow, p: PostRow): Email {
+  return {
+    subject: `${f.name} sent their own version of a post for approval`,
+    text: [
+      `${nameOf(f)} rewrote their post for ${longDay(p.due)}, "${p.title}", and is waiting for one of you to approve it.`,
+      "", "Their version:", "", (p.rewriteBody ?? "").trim(), "",
+      "Approve it, or keep the original, on the calendar:", CALENDAR_URL, "",
+      "The post stays locked on their page until one of you does.",
+    ].join("\n"),
+  };
+}
+export function composeEscalation(f: FellowRow, p: PostRow, sentAt: string): Email {
+  return {
+    subject: `Still waiting: ${f.name}'s version of a post (12 hours)`,
+    text: [
+      `Nobody has approved ${nameOf(f)}'s own version of their ${longDay(p.due)} post, "${p.title}", or kept the original. Vanshika was emailed about it at ${timeLabel(sentAt)} on ${dayLabel(ist(new Date(sentAt)).date)}.`,
+      "", "It's on the calendar:", CALENDAR_URL,
+    ].join("\n"),
+  };
+}
+export function composeSafetyNet(items: ReturnType<typeof atRisk>): Email {
+  return {
+    subject: `${plural(items.length, "post")} due in the next 2 days ${items.length === 1 ? "isn't" : "aren't"} approved yet`,
+    text: [
+      "These posts are due in the next 2 days and nobody has approved them yet:", "",
+      ...items.map((x) => `- ${nameOf(x.fellow)}, ${dayLabel(x.draft.due)}: "${x.draft.title}"${x.draft.status === "changes" ? " (sent back for changes)" : ""}`),
+      "", "Review them on the calendar:", CALENDAR_URL,
+    ].join("\n"),
+  };
+}
+export function composeSaturday(short: ReturnType<typeof weekNeeds>, monday: string): Email {
+  const missing = short.reduce((n, x) => n + x.missing, 0);
+  return {
+    subject: `${plural(short.length, "fellow")} still need${short.length === 1 ? "s" : ""} posts for next week`,
+    text: [
+      `These fellows still need posts for next week (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}), ${plural(missing, "post")} in all:`, "",
+      ...short.map((x) => `- ${nameOf(x.fellow)}: ${x.missing} more (${x.written} of ${x.expected} written)`),
+      "", "The deadline is tomorrow, Sunday, at 6 pm.", "", CALENDAR_URL,
+    ].join("\n"),
+  };
+}
+export function composeDeadline(all: ReturnType<typeof weekNeeds>, monday: string): Email {
+  const short = all.filter((x) => x.missing > 0);
+  return short.length ? {
+    subject: `Deadline now: ${plural(short.length, "fellow")} still missing posts for next week`,
+    text: [
+      `It's 6 pm on Sunday, the deadline for next week's posts (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}). Still missing:`, "",
+      ...short.map((x) => `- ${nameOf(x.fellow)}: ${x.missing} more (${x.written} of ${x.expected} written)`),
+      "", CALENDAR_URL,
+    ].join("\n"),
+  } : {
+    subject: "Deadline: next week's posts are all written",
+    text: `It's 6 pm on Sunday, the deadline for next week's posts (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}). Every active fellow's posts are written. Thank you.`,
+  };
+}
+export const GROUP_MESSAGE = [
+  "Hi everyone! This week's posts are ready on your fellowship pages.",
+  "",
+  "You can schedule them on LinkedIn in advance: start a post, tap the clock icon next to Post, and pick the day and time.",
+  "",
+  "Once a post goes live, paste its link on your page so we know it's up.",
+].join("\n");
+export function composeGroupMessage(monday: string): Email {
+  return {
+    subject: "Paste this in the fellows' WhatsApp group",
+    text: [`For the week of ${dayLabel(monday)}. Copy the message below into the fellows' WhatsApp group:`, "", "----------", GROUP_MESSAGE, "----------"].join("\n"),
+  };
+}
+export const REPORT_SUBJECT = "Posting report";
+export function composeReport(items: ReturnType<typeof dueOn>, date: string): Email {
+  const up = items.filter((x) => x.posts.every(isUp));
+  const down = items.filter((x) => !x.posts.every(isUp));
+  const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`, ""];
+  if (down.length) lines.push("Not posted:", ...down.map((x) => `- ${x.fellow.name}: "${x.posts.filter((p) => !isUp(p)).map((p) => p.title).join('", "')}"`), "");
+  if (up.length) lines.push("Posted:", ...up.map((x) => `- ${x.fellow.name}${x.posts[0].postUrl ? `: ${x.posts[0].postUrl}` : ""}`), "");
+  if (down.length) lines.push(`Reply "send reminder" to this email and the ${plural(down.length, "fellow")} who didn't post will get a reminder email.`);
+  return { subject: `${REPORT_SUBJECT}: ${dayLabel(date)}`, text: lines.join("\n").trim() };
+}
+export const WHATSAPP_MESSAGE = "Hi! Today's post isn't up on LinkedIn yet. It's ready on your fellowship page. Once it's up, please paste the post's link on your page. Team Studojo";
+export function composeWhatsAppList(items: ReturnType<typeof notPostedOn>, date: string): Email {
+  return {
+    subject: `9 pm WhatsApp: ${plural(items.length, "fellow")} haven't posted today`,
+    text: [
+      `${plural(items.length, "fellow")} with a post on ${dayLabel(date)} ${items.length === 1 ? "hasn't" : "haven't"} posted yet. Send each of them this message on WhatsApp:`, "",
+      "----------", WHATSAPP_MESSAGE, "----------", "",
+      ...items.map((x) => `- ${x.fellow.name}: ${x.fellow.whatsapp || "no WhatsApp number on file"}`),
+    ].join("\n"),
+  };
+}
+export function composeReplyAck(reportDate: string, names: string[]): Email {
+  return names.length ? {
+    subject: `Re: ${REPORT_SUBJECT}: ${dayLabel(reportDate)}`,
+    text: `Done. Reminder emails are going out to ${names.join(", ")}, one at a time a few minutes apart. Anyone whose email for today hasn't gone yet gets it in that same email.`,
+  } : {
+    subject: `Re: ${REPORT_SUBJECT}: ${dayLabel(reportDate)}`,
+    text: `Everyone who had a post on ${dayLabel(reportDate)} has posted it since, so no reminder went out.`,
+  };
+}
+
+/** When a scheduled job next runs (ISO), or null for the ones that run when something happens. */
+export function nextRun(kind: Kind, now: Date, postingDays: string[]): string | null {
+  const today = ist(now).date;
+  for (let i = 0; i < 9; i++) {
+    const d = addDays(today, i);
+    const at = (minutes: number, ok: boolean) => (ok && istAt(d, minutes) > now ? istAt(d, minutes).toISOString() : null);
+    let t: string | null;
+    switch (kind) {
+      case "daily-report": t = at(AT.report, isPostingDay(addDays(d, -1), postingDays)); break;
+      case "fellow-day": t = at(AT.fellowEmail, isPostingDay(d, postingDays)); break;
+      case "safety-net": t = at(AT.safetyNet, true); break;
+      case "sat-need": t = at(AT.saturday, dowOf(d) === 6); break;
+      case "sun-deadline": case "sun-group": t = at(AT.sunday, dowOf(d) === 0); break;
+      case "wa-list": t = at(AT.whatsapp, isPostingDay(d, postingDays)); break;
+      default: return null;
+    }
+    if (t) return t;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- the page (/fellowship-program/reminders)
+export interface ViewLogRow {
+  id: number; key: string; kind: string; audience: string; toName: string | null; toEmail: string | null; sentTo: string | null;
+  subject: string | null; body: string | null; status: string; mode: string | null; scheduledFor: string | null; sentAt: string | null;
+  error: string | null; createdAt: string | null; reply: string | null;
+}
+export interface ViewInput {
+  now: Date; s: Snapshot; log: ViewLogRow[];
+  settings: { mode: Mode; testTo: string; updatedBy: string | null; updatedAt: string | null; lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null };
+  health: { sending: boolean; sender: string; inbox: boolean; team: boolean };
+}
+/** Everything the page shows: the switch, the team's half, the fellows' half and what went out. */
+export function buildView({ now, s, log, settings: st, health }: ViewInput) {
+  const { date: today } = ist(now);
+  const last = (kind: string) => { const l = log.find((x) => x.kind === kind && x.status !== "queued"); return l ? { at: l.sentAt ?? l.createdAt, status: l.status, note: l.error } : null; };
+  const next = (kind: Kind) => nextRun(kind, now, s.postingDays);
+  const job = (kind: Kind, what: string, when: string, to: string) => ({ kind, what, when, to, last: last(kind), next: next(kind) });
+
+  const fellowLog = (fid: number) => log.filter((l) => l.key === `fellow-day:${today}:${fid}`)[0] ?? null;
+  const postingToday = isPostingDay(today, s.postingDays);
+  const todayRows = postingToday ? dueOn(s, today).map(({ fellow, posts }) => {
+    const l = fellowLog(fellow.id);
+    const up = posts.every((p) => p.status === "posted");
+    return {
+      id: fellow.id, name: fellow.name, email: fellow.email, whatsapp: fellow.whatsapp, titles: posts.map((p) => p.title), posted: up,
+      reminder: l ? { status: l.status, at: l.sentAt ?? l.scheduledFor, note: l.error } : null,
+    };
+  }).sort((a, b) => Number(a.posted) - Number(b.posted) || a.name.localeCompare(b.name)) : [];
+
+  return {
+    now: now.toISOString(), today, mode: st.mode, testTo: st.testTo, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
+    health: { lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError, ...health },
+    people: { pranav: s.team.pranav, vanshika: s.team.vanshika },
+    counts: {
+      active: s.fellows.filter((f) => !f.friend).length, friends: s.fellows.filter((f) => f.friend).map((f) => f.name),
+      noEmail: s.fellows.filter((f) => !f.friend && !f.email).map((f) => f.name),
+    },
+    team: {
+      jobs: [
+        job("approval", "A fellow sends their own version of a post for approval", "As soon as it happens", "You and Vanshika"),
+        job("approval-12h", "Nobody has approved it or kept the original 12 hours later", "12 hours after Vanshika's email", "You"),
+        job("daily-report", "Who had a post due yesterday and who posted. Reply \"send reminder\" to remind the ones who didn't", "9 am, Tuesday to Saturday", "You"),
+        job("safety-net", "Posts due in the next 2 days that aren't approved yet", "10 am every day, only when there are any", "Vanshika"),
+        job("sat-need", "The fellows who still need posts for next week, with counts", "Saturday 10 am", "Vanshika"),
+        job("sun-deadline", "Deadline for next week's posts, and anyone still missing", "Sunday 6 pm", "Vanshika"),
+        job("sun-group", "The message to paste in the fellows' WhatsApp group", "Sunday 6 pm", "You and Vanshika"),
+        job("wa-list", "Who still hasn't posted, with the WhatsApp message to send them", "9 pm on posting days, only when there are any", "You and Vanshika"),
+      ],
+      versions: pendingVersions(s).map(({ post, fellow }) => {
+        const k = versionKey(post);
+        const v = log.find((l) => l.key === `${k}:${s.team.vanshika.key}`);
+        return {
+          fellow: fellow.name, title: post.title, due: post.due, since: post.rewriteAt, emailedAt: v?.sentAt ?? null,
+          escalateAt: v?.sentAt ? new Date(Date.parse(v.sentAt) + ESCALATE_HOURS * 3600000).toISOString() : null,
+          escalated: log.some((l) => l.key === `approval-12h:${post.id}:${Date.parse(post.rewriteAt!)}` && l.status === "sent"),
+        };
+      }),
+      nextWeek: { monday: nextMonday(today), needs: weekNeeds(s, nextMonday(today)).map((n) => ({ name: n.fellow.name, friend: n.fellow.friend, written: n.written, expected: n.expected, missing: n.missing })) },
+    },
+    fellows: {
+      jobs: [
+        job("fellow-day", "One email that today's post isn't up yet, only to fellows who haven't posted", "10 am on posting days, one at a time, 4 to 6 minutes apart", "Fellows who haven't posted"),
+        job("fellow-missed", "A reminder about yesterday's post, after your reply to the 9 am report", "When you reply \"send reminder\" (folded into the 10 am email when it hasn't gone yet)", "Fellows who missed it"),
+        job("sun-group", "This week's posts are ready, and they can schedule them on LinkedIn", "Sunday 6 pm, pasted by you or Vanshika", "The fellows' WhatsApp group"),
+        job("wa-list", "The same reminder on WhatsApp", "9 pm on posting days, sent by you or Vanshika", "Fellows who still haven't posted"),
+      ],
+      postingToday, today: todayRows,
+      groupMessage: GROUP_MESSAGE, whatsappMessage: WHATSAPP_MESSAGE,
+    },
+    log: log.filter((l) => !(l.kind === "reminder-request" && l.status === "ignored")).slice(0, 80),
+    replies: log.filter((l) => l.kind === "reminder-request").slice(0, 10),
+  };
+}
+
+// ---------------------------------------------------------------- the founder's reply
+/** The report day a reply is about, from its subject ("Re: Posting report: Mon 30 Nov"), within the last 10 days. */
+export function reportDateOf(subject: string, today: string): string | null {
+  const m = subject.match(/Posting report:?\s*(Sun|Mon|Tue|Wed|Thu|Fri|Sat)\s+(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i);
+  if (!m) return null;
+  const label = `${m[1][0].toUpperCase()}${m[1].slice(1, 3).toLowerCase()} ${Number(m[2])} ${m[3][0].toUpperCase()}${m[3].slice(1, 3).toLowerCase()}`;
+  for (let i = 0; i <= 10; i++) { const d = addDays(today, -i); if (dayLabel(d) === label) return d; }
+  return null;
+}
+/** What the founder wrote above the quoted report. */
+export function replyText(body: string): string {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\s*>/.test(l) || /^-+\s*Original Message\s*-+$/i.test(l) || /^\s*From:\s/.test(l)) break;
+    if (/^\s*On\b.*\bwrote:\s*$/.test(l) || (/^\s*On\b/.test(l) && /^.*\bwrote:\s*$/.test(lines[i + 1] ?? ""))) break;
+    out.push(l);
+  }
+  return out.join("\n").trim();
+}
+/** "send reminder", "remind them", "yes send", "go ahead"; not "don't send". */
+export function asksForReminder(reply: string): boolean {
+  const t = reply.toLowerCase();
+  if (/\b(don'?t|do not|no need|stop|cancel|wait|hold)\b/.test(t)) return false;
+  return /\b(send|remind|reminder|reminders|nudge|go ahead|do it|yes)\b/.test(t);
+}
+
+// ---------------------------------------------------------------- a raw email (the reply read from the inbox)
+/** Headers (lower-case names) and the plain-text body of a raw RFC 822 message. */
+export function parseMessage(raw: string): { headers: Record<string, string>; text: string } {
+  const sep = raw.search(/\r?\n\r?\n/);
+  const head = sep < 0 ? raw : raw.slice(0, sep);
+  const body = sep < 0 ? "" : raw.slice(sep).replace(/^\r?\n\r?\n/, "");
+  const headers: Record<string, string> = {};
+  for (const line of head.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i > 0) { const k = line.slice(0, i).trim().toLowerCase(); if (!(k in headers)) headers[k] = decodeWords(line.slice(i + 1).trim()); }
+  }
+  return { headers, text: textOf(headers, body) };
+}
+function textOf(headers: Record<string, string>, body: string): string {
+  const type = (headers["content-type"] ?? "text/plain").toLowerCase();
+  if (type.startsWith("multipart/")) {
+    const b = (headers["content-type"] ?? "").match(/boundary="?([^";]+)"?/i)?.[1];
+    if (!b) return "";
+    const parts = body.split(`--${b}`).slice(1).filter((p) => !p.startsWith("--"));
+    let html = "";
+    for (const part of parts) {
+      const m = parseMessage(part.replace(/^\r?\n/, ""));
+      const t = (m.headers["content-type"] ?? "text/plain").toLowerCase();
+      if (t.startsWith("text/plain") || t.startsWith("multipart/")) { if (m.text.trim()) return m.text; }
+      else if (t.startsWith("text/html") && !html) html = m.text;
+    }
+    return html;
+  }
+  const decoded = decodeBody(body, headers["content-transfer-encoding"] ?? "");
+  return type.startsWith("text/html") ? decoded.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div)>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'") : decoded;
+}
+function decodeBody(body: string, cte: string): string {
+  const e = cte.trim().toLowerCase();
+  if (e === "base64") return Buffer.from(body.replace(/\s+/g, ""), "base64").toString("utf8");
+  if (e === "quoted-printable") return qp(body);
+  return body;
+}
+function qp(s: string): string {
+  const bytes: number[] = [];
+  const t = s.replace(/=\r?\n/g, "");
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(t.slice(i + 1, i + 3))) { bytes.push(parseInt(t.slice(i + 1, i + 3), 16)); i += 2; }
+    else for (const b of Buffer.from(t[i], "utf8")) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+function decodeWords(v: string): string {
+  return v.replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (_, _cs, enc, data) =>
+    enc.toLowerCase() === "b" ? Buffer.from(data, "base64").toString("utf8") : qp(data.replace(/_/g, " ")));
+}

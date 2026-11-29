@@ -76,6 +76,8 @@ export default [
   // calendar, where Claude's drafts are reviewed. The old calendar address redirects.
   route("fellowship-program", "routes/fellowship-program.tsx"),
   route("fellowship-program/calendar", "routes/fellowship-calendar.tsx"),
+  // Reminders (29 Nov 2026): the founder's own design, for the team and for fellows, its switch and what went out.
+  route("fellowship-program/reminders", "routes/fellowship-reminders.tsx"),
   route("fellowship/calendar", "routes/fellowship-calendar-redirect.tsx"),
   route("sensei", "routes/sensei.tsx"),
   route("b2b-gtm", "routes/b2b-gtm.tsx"),
@@ -102,6 +104,8 @@ export default [
   route("api/ugc-creators", "routes/api.ugc-creators.tsx"),
   route("api/ugc-creators/:id", "routes/api.ugc-creators.$id.tsx"),
   route("api/fellowship-calendar", "routes/api.fellowship-calendar.tsx"),
+  route("api/fellowship-reminders", "routes/api.fellowship-reminders.tsx"),
+  route("api/fellowship-reminders/tick", "routes/api.fellowship-reminders-tick.tsx"),
   route("api/fellowship-dashboard", "routes/api.fellowship-dashboard.tsx"),
   route("api/fellowship-proof", "routes/api.fellowship-proof.tsx"),
   // Vanshika's Claude Code (shared key, not an admin login): drafts in, never approval.
