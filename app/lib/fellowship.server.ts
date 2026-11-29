@@ -3,6 +3,7 @@ import { deletePhoto, isAnalyticsRef, isPhotoRef, newPhotoRef, PHOTOS_PER_POST, 
 import { sendDirectGmail } from "~/lib/gmail-direct.server";
 import { sql } from "drizzle-orm";
 import { numbersFromFiles, type FileWeek } from "./fellowship-files";
+import { startRollover } from "./fellowship-rollover.server";
 import {
   HIRING_PIPELINE,
   MILESTONES,
@@ -52,6 +53,8 @@ export interface Draft {
 }
 export interface Post {
   id: number; creatorId: number; title: string; body: string; kind: Kind; due: string; status: string;
+  /** The day it was first meant for, when a missed post has moved up the calendar (fellowship-rollover.server.ts); weeks are counted by it. */
+  planned: string | null;
   copiedAt: string | null; ownLine: string | null; postedAt: string | null; url: string | null;
   impressions: number | null; reactions: number | null; comments: number | null; screenshot: string | null; metricsAt: string | null;
   review: Review | null; insight: string | null; insightAt: string | null; createdAt: string; createdBy: string | null;
@@ -157,7 +160,7 @@ function toFellow(r: Record<string, unknown>): Fellow {
 function toPost(r: Record<string, unknown>): Post {
   return {
     id: Number(r.id), creatorId: Number(r.creator_id), title: String(r.title), body: String(r.body), kind: r.kind === "studojo" ? "studojo" : "personal",
-    due: String(r.due), status: String(r.status), copiedAt: iso(r.copied_at), ownLine: (r.own_line as string) ?? null, postedAt: iso(r.posted_at),
+    due: String(r.due), planned: r.planned_due ? String(r.planned_due) : null, status: String(r.status), copiedAt: iso(r.copied_at), ownLine: (r.own_line as string) ?? null, postedAt: iso(r.posted_at),
     url: (r.post_url as string) ?? null, impressions: r.impressions == null ? null : Number(r.impressions),
     reactions: r.reactions == null ? null : Number(r.reactions), comments: r.comments == null ? null : Number(r.comments),
     screenshot: (r.screenshot_url as string) ?? null, metricsAt: iso(r.metrics_at), review: jsonOf<Review | null>(r.review, null),
@@ -177,7 +180,7 @@ function toDraft(r: Record<string, unknown>): Draft {
 
 const FELLOW_COLS = sql`id, application_id, slug, full_name, email, whatsapp, linkedin_url, college, field, cohort, status,
   connections_at_join, to_char(joined_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS joined_day, learnings, team_notes, nudged_at, plan, friend, intern_at, referred_at`;
-const POST_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, status, copied_at, own_line, posted_at,
+const POST_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, to_char(planned_due, 'YYYY-MM-DD') AS planned_due, status, copied_at, own_line, posted_at,
   post_url, impressions, reactions, comments, screenshot_url, metrics_at, review, insight, insight_at, created_at, created_by,
   photo_idea, photo_url, photo_help_at, analytics_url, analytics, rewrite_body, rewrite_at, rewrite_reply`;
 const DRAFT_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, angle, photo_idea, status, batch, feedback, versions, created_at, updated_at`;
@@ -883,7 +886,8 @@ export function verdictOf(p: Post, own: Post[], all: Post[]) {
 export function standing(posts: Post[], today: string, postsPerWeek: number) {
   const thisWeek = weekOf(today);
   const byWeek = new Map<string, Post[]>();
-  for (const p of posts) { const w = weekOf(p.due); if (!byWeek.has(w)) byWeek.set(w, []); byWeek.get(w)!.push(p); }
+  // By the week a post was first meant for: a missed post that moved up the calendar still counts against that week.
+  for (const p of posts) { const w = weekOf(p.planned ?? p.due); if (!byWeek.has(w)) byWeek.set(w, []); byWeek.get(w)!.push(p); }
   // A blocked post is neither posted nor due (the fellow can't post it): a week is complete once its other posts
   // are up, and a week where every post is blocked neither counts toward the run nor breaks it (same as creatorStats).
   const live = (ps: Post[] | undefined) => (ps ?? []).filter((p) => p.status !== "blocked");
@@ -1010,7 +1014,7 @@ export async function programmeDashboard() {
   const weeks: string[] = [];
   for (let w = cal.programmeStart; w <= thisWeek; w = addDays(w, 7)) weeks.push(w);
   const weekly = weeks.slice(-8).map((w) => {
-    const due = posts.filter((p) => weekOf(p.due) === w && p.status !== "blocked");
+    const due = posts.filter((p) => weekOf(p.planned ?? p.due) === w && p.status !== "blocked");
     const up = posts.filter((p) => isPosted(p) && postedOn(p) && weekOf(postedOn(p)!) === w);
     return {
       week: w, partial: w === thisWeek, due: due.length, postedOfDue: due.filter(isPosted).length,
@@ -1025,7 +1029,7 @@ export async function programmeDashboard() {
   });
   const drafts = everyone.flatMap((f) => f.drafts);
   // Posts this week against the target (every active fellow's weekly posts), and day by day.
-  const weekPosts = posts.filter((p) => weekOf(p.due) === thisWeek && p.status !== "blocked");
+  const weekPosts = posts.filter((p) => weekOf(p.planned ?? p.due) === thisWeek && p.status !== "blocked");
   const daily = Array.from({ length: 7 }, (_, i) => addDays(thisWeek, i)).map((d) => ({
     day: d,
     due: posts.filter((p) => p.due === d && p.status !== "blocked").length,
@@ -1441,3 +1445,6 @@ export async function setLearnings(fellowId: number, text: unknown) {
 }
 
 export const HIRING = HIRING_PIPELINE;
+
+// Missed posts move up the calendar every half hour, from when the server starts (fellowship-rollover.server.ts).
+startRollover();
