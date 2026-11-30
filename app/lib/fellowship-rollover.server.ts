@@ -9,6 +9,10 @@
 // team gives those a new date when it releases them).
 //
 // Runs every 30 minutes, on one pod at a time (a Postgres advisory lock held for the run's transaction).
+//
+// Drafts move from the start: a draft past its day can't be approved (the calendar refuses a past date and
+// "Approve all" skips it), so it sat in "To review" for good (the founder, 30 Nov). Posts move once the fellow
+// page counts a moved post toward its first week (frontend #443); until then MOVE_POSTS stays off.
 import db from "./db.server";
 import { sql } from "drizzle-orm";
 import { ensureCreatorTables } from "./ugc-creators.server";
@@ -18,6 +22,9 @@ const EVERY_MS = 30 * 60_000;
 const DAY_MS = 86_400_000;
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const DEFAULT_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+/** Turn on when frontend #443 is live. FELLOWSHIP_ROLL_POSTS=on turns it on without a code change (tests). */
+const MOVE_POSTS = false;
+const movePosts = () => MOVE_POSTS || process.env.FELLOWSHIP_ROLL_POSTS === "on";
 
 /** Today in India as "YYYY-MM-DD". */
 export const istDay = (now: Date = new Date()) => new Date(now.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10);
@@ -59,7 +66,7 @@ export async function rollMissed(now: Date = new Date()): Promise<{ posts: numbe
     const fellows = rowsOf(await tx.execute(sql`
       SELECT DISTINCT c.id FROM ugc_creators c
       WHERE c.status = 'active' AND (
-        EXISTS (SELECT 1 FROM ugc_creator_posts p WHERE p.creator_id = c.id AND p.status = 'ready' AND p.due_date < ${today}::date)
+        (${movePosts()}::boolean AND EXISTS (SELECT 1 FROM ugc_creator_posts p WHERE p.creator_id = c.id AND p.status = 'ready' AND p.due_date < ${today}::date))
         OR EXISTS (SELECT 1 FROM ugc_creator_drafts d WHERE d.creator_id = c.id AND d.due_date < ${today}::date)
       )
       ORDER BY c.id
@@ -80,10 +87,12 @@ export async function rollMissed(now: Date = new Date()): Promise<{ posts: numbe
         ),
       ]);
       const missed = [
-        ...rowsOf(await tx.execute(sql`
-          SELECT id, due_date, 'post' AS what FROM ugc_creator_posts
-          WHERE creator_id = ${id} AND status = 'ready' AND due_date < ${today}::date
-        `)),
+        ...(movePosts()
+          ? rowsOf(await tx.execute(sql`
+              SELECT id, due_date, 'post' AS what FROM ugc_creator_posts
+              WHERE creator_id = ${id} AND status = 'ready' AND due_date < ${today}::date
+            `))
+          : []),
         ...rowsOf(await tx.execute(sql`
           SELECT id, due_date, 'draft' AS what FROM ugc_creator_drafts WHERE creator_id = ${id} AND due_date < ${today}::date
         `)),
