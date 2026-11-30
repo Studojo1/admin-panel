@@ -132,6 +132,9 @@ async function createTables() {
   // tell us. Personal posts only (never a Studojo post), no reminders or nudges, not held to the programme's rules
   // and not counted in its numbers. Their drafts are reviewed and approved like anyone's. Set on their desk.
   await db.execute(sql`ALTER TABLE ugc_creators ADD COLUMN IF NOT EXISTS friend BOOLEAN NOT NULL DEFAULT false`);
+  // The day a post was first meant for, kept when a missed post moves up the calendar (fellowship-rollover.server.ts,
+  // 29 Nov 2026). Week counts go by it, so a moved post never makes a week look complete. NULL: never moved.
+  await db.execute(sql`ALTER TABLE ugc_creator_posts ADD COLUMN IF NOT EXISTS planned_due DATE`);
   // What a fellow went on to, marked by the team on their applicant profile:
   // the growth internship at Studojo, or a referral to someone hiring in our
   // network. These fill the last two stages of the applicants' pipeline.
@@ -343,6 +346,8 @@ export interface PostRow {
   body: string;
   kind: string;
   due_date: string;
+  /** The day it was first meant for, when it has moved up the calendar since; weeks are counted by it. */
+  planned_due?: string | Date | null;
   /** 'ready' (approved, on their page), 'posted', or 'blocked' (taken back by the team). */
   status: string;
   copied_at: string | null;
@@ -422,10 +427,12 @@ export function creatorStats(allPosts: PostRow[], now: Date = new Date()): Creat
   // posted, and it is never the fellow's miss: it doesn't count as due, and a
   // week whose posts are all blocked neither counts nor breaks the run.
   const posts = allPosts.filter((p) => p.status !== "blocked");
-  const blockedWeeks = new Set(allPosts.filter((p) => p.status === "blocked").map((p) => weekOf(dayOf(p.due_date))));
+  // A post belongs to the week it was first meant for, even after it moved up the calendar.
+  const weekOfPost = (p: PostRow) => weekOf(dayOf(p.planned_due ?? p.due_date));
+  const blockedWeeks = new Set(allPosts.filter((p) => p.status === "blocked").map(weekOfPost));
   const byWeek = new Map<string, PostRow[]>();
   for (const p of posts) {
-    const w = weekOf(dayOf(p.due_date));
+    const w = weekOfPost(p);
     if (!byWeek.has(w)) byWeek.set(w, []);
     byWeek.get(w)!.push(p);
   }
