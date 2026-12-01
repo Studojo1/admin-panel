@@ -128,8 +128,11 @@ jobs:
           # the liveness probe killed it, and every restart started a cold cache
           # (15 Nov 2026, 33 restarts, blank pages). Ask for real CPU and only
           # restart after a minute without an answer.
+          # The dashboard holds the student data in memory and builds the next copy
+          # beside the old one; at 512Mi both pods hit Node's ~250 MB heap together
+          # (2 Dec 2026, 01:47 IST, 503). 1Gi with a 768 MB heap.
           kubectl patch deployment/${{ env.APP_NAME }} -n studojo --type=strategic -p \
-            '{"spec":{"template":{"spec":{"containers":[{"name":"${{ env.APP_NAME }}","resources":{"requests":{"cpu":"100m"}},"livenessProbe":{"timeoutSeconds":10,"failureThreshold":6},"readinessProbe":{"timeoutSeconds":5}}]}}}}'
+            '{"spec":{"template":{"spec":{"containers":[{"name":"${{ env.APP_NAME }}","resources":{"requests":{"cpu":"100m"},"limits":{"memory":"1Gi"}},"env":[{"name":"NODE_OPTIONS","value":"--max-old-space-size=768"}],"livenessProbe":{"timeoutSeconds":10,"failureThreshold":6},"readinessProbe":{"timeoutSeconds":5}}]}}}}'
 
       - name: Fellowship reminders timer
         run: |
