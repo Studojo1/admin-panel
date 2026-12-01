@@ -23,7 +23,7 @@ interface LogRow {
   status: string; mode: string | null; scheduledFor: string | null; sentAt: string | null; error: string | null; createdAt: string | null; reply: string | null;
 }
 interface View {
-  now: string; today: string; mode: Mode; testTo: string; updatedBy: string | null; updatedAt: string | null;
+  now: string; today: string; mode: Mode; testTo: string; startAt: string | null; updatedBy: string | null; updatedAt: string | null;
   health: { lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null; sending: boolean; sender: string; inbox: boolean; team: boolean };
   counts: { active: number };
   log: LogRow[];
@@ -143,7 +143,7 @@ function Switch({ V, setV }: { V: View; setV: (v: View) => void }) {
       <div className="fr-switch-row">
         <div>
           <h2 className="card-title" id="fr-switch-title">Sending</h2>
-          <p className="card-sub">{words[V.mode]}{V.updatedAt ? ` Set by ${V.updatedBy ?? "someone"} ${when(V.updatedAt, V.now)}.` : ""}</p>
+          <p className="card-sub">{words[V.mode]}{V.mode !== "off" && V.startAt && Date.parse(V.startAt) > Date.parse(V.now) ? ` Nothing goes out before ${when(V.startAt, V.now)}.` : ""}{V.updatedAt ? ` Set by ${V.updatedBy ?? "someone"} ${when(V.updatedAt, V.now)}.` : ""}</p>
         </div>
         <div className="fr-seg" role="radiogroup" aria-label="Sending">
           {(["off", "test", "live"] as Mode[]).map((m) => (

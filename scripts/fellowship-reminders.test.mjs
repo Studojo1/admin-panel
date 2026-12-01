@@ -300,6 +300,7 @@ test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test addre
   assert.match(src, /if \(st\.mode === "test"\)[\s\S]{0,200}st\.testTo/, "Test sends to the test address");
   assert.match(src, /if \(st\.mode === "off"\) return/, "Off returns before anything is planned or sent");
   assert.match(src, /pg_try_advisory_lock/);
+  assert.match(src, /if \(st\.startAt && now\.getTime\(\) < Date\.parse\(st\.startAt\)\) return/, "nothing before the start date");
   assert.match(src, /R\.GAP\.min \* 60000/, "a fellow email waits for the gap after the last one");
   assert.match(src, /kind: "onboard-alert", audience: "team", to: snap\.team\.pranav[^\n]*replyTo: w\.email/, "the founder's alert answers straight to the fellow");
   assert.match(src, /fellowReplyTo\(c\.onboard \|\| c\.refill\)/, "an onboarding or out-of-stories fellow's replies go to the inbox the server reads");

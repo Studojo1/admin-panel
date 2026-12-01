@@ -47,6 +47,8 @@ export function ensureReminderTables() {
       )
     `);
     await db.execute(sql`INSERT INTO fellowship_reminder_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING`);
+    // Nothing goes out before this moment, whatever the switch says (the founder, 1 Dec 2026: "don't send today, from tomorrow").
+    await db.execute(sql`ALTER TABLE fellowship_reminder_settings ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ`);
     await db.execute(sql`
       CREATE TABLE IF NOT EXISTS fellowship_reminder_log (
         id SERIAL PRIMARY KEY,
@@ -79,7 +81,7 @@ export function ensureReminderTables() {
 
 // ---------------------------------------------------------------- settings
 export interface Settings {
-  mode: R.Mode; testTo: string; team: R.Team | null; updatedBy: string | null; updatedAt: string | null;
+  mode: R.Mode; testTo: string; team: R.Team | null; startAt: string | null; updatedBy: string | null; updatedAt: string | null;
   lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null;
 }
 export async function settings(): Promise<Settings> {
@@ -88,7 +90,7 @@ export async function settings(): Promise<Settings> {
   const mode = r.mode === "test" || r.mode === "live" ? r.mode : "off";
   const pranav = str(r.pranav_email)?.trim(), vanshika = str(r.vanshika_email)?.trim();
   return {
-    mode, team: pranav && vanshika ? R.teamOf(pranav, vanshika) : null, testTo: String(r.test_to || pranav || ""), updatedBy: str(r.updated_by), updatedAt: iso(r.updated_at),
+    mode, team: pranav && vanshika ? R.teamOf(pranav, vanshika) : null, startAt: iso(r.start_at), testTo: String(r.test_to || pranav || ""), updatedBy: str(r.updated_by), updatedAt: iso(r.updated_at),
     lastTickAt: iso(r.last_tick_at), lastInboxAt: iso(r.last_inbox_at), lastInboxError: str(r.last_inbox_error),
   };
 }
@@ -417,6 +419,7 @@ export async function tick(now = new Date()) {
   const st = await settings();
   if (st.mode === "off") return { mode: st.mode, ran: false };
   if (!st.team) return { mode: st.mode, ran: false, error: "team addresses not set" };
+  if (st.startAt && now.getTime() < Date.parse(st.startAt)) return { mode: st.mode, ran: false, waitingUntil: st.startAt };
   // Two admin pods and a CronJob that may overlap: one tick at a time.
   const client = await pool.connect();
   try {
@@ -468,7 +471,7 @@ export async function reminderView(now = new Date()) {
   }));
   return R.buildView({
     now, s, log,
-    settings: { mode: st.mode, testTo: st.testTo, updatedBy: st.updatedBy, updatedAt: st.updatedAt, lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError },
+    settings: { mode: st.mode, testTo: st.testTo, startAt: st.startAt, updatedBy: st.updatedBy, updatedAt: st.updatedAt, lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError },
     health: { sending: sendingReady(), sender: SENDER, inbox: Boolean((process.env.STUDOJO_GMAIL_APP_PASSWORD || "").trim()), team: Boolean(st.team) },
   });
 }

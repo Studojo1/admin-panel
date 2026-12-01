@@ -554,7 +554,7 @@ export interface ViewLogRow {
 }
 export interface ViewInput {
   now: Date; s: Snapshot; log: ViewLogRow[];
-  settings: { mode: Mode; testTo: string; updatedBy: string | null; updatedAt: string | null; lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null };
+  settings: { mode: Mode; testTo: string; startAt: string | null; updatedBy: string | null; updatedAt: string | null; lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null };
   health: { sending: boolean; sender: string; inbox: boolean; team: boolean };
 }
 /**
@@ -563,7 +563,7 @@ export interface ViewInput {
  */
 export function buildView({ now, s, log, settings: st, health }: ViewInput) {
   return {
-    now: now.toISOString(), today: ist(now).date, mode: st.mode, testTo: st.testTo, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
+    now: now.toISOString(), today: ist(now).date, mode: st.mode, testTo: st.testTo, startAt: st.startAt, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
     health: { lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError, ...health },
     counts: { active: s.fellows.filter((f) => !f.friend).length },
     // A reply that wasn't a request to send reminders isn't something that went out.
