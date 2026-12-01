@@ -51,7 +51,7 @@ const KIND: Record<string, string> = {
   approval: "Approval request", "approval-12h": "12 hours, no action", "daily-report": "Daily report", "safety-net": "Safety net", "sat-need": "Saturday: posts needed",
   "sun-deadline": "Sunday deadline", "sun-group": "Group message to paste", "wa-list": "9 pm WhatsApp list", "reminder-request": "Your reply", "reply-ack": "Reply confirmed",
   "fellow-day": "Today's post", "fellow-missed": "Yesterday's post",
-  "onboard-nudge": "Talk to your page", "onboard-reply": "Their reply", "onboard-alert": "A new fellow replied",
+  "onboard-nudge": "Talk to your page", "refill-nudge": "New stories needed", "onboard-reply": "Their reply", "onboard-alert": "A fellow replied",
 };
 const STATUS: Record<string, { label: string; cls: string }> = {
   sent: { label: "Sent", cls: "pill-active" }, queued: { label: "Waiting its turn", cls: "pill-new" }, sending: { label: "Sending", cls: "pill-new" },

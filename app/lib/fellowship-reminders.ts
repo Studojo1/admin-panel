@@ -20,6 +20,10 @@
 // Onboarding (1 Dec 2026): once a new fellow's onboarding email has gone (ugc_creators.onboarding_mail_at, set when
 // it is sent), one email a day from the next day at 11 am until they start talking to their page (their first story
 // in the Talk tab) or reply. The moment they reply, the daily emails stop and the founder is emailed.
+// Out of stories (1 Dec 2026): a fellow who has talked to their page but stopped, so their posts have used up what
+// they told it, gets a second sequence with its own wording, the same way: one email a day at 11 am until they tell
+// their page a new story or reply. "Stopped" means all of: stories before; none new for STALE_DAYS; posts written for
+// them since their last story; and fewer than a week's posts written ahead.
 // Nothing is sent until the founder switches the page to Test (every email to the test address) or Live.
 
 export type Mode = "off" | "test" | "live";
@@ -27,7 +31,7 @@ export type Audience = "team" | "fellows";
 export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
-  | "onboard-nudge" | "onboard-reply" | "onboard-alert";
+  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -61,6 +65,8 @@ export const AT = {
 const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150, onboarding: 420 } as const;
 /** Minutes between any two fellow emails: a random gap in this range. */
 export const GAP = { min: 4, max: 6 } as const;
+/** Days without a new story before a fellow who used to talk counts as stopped. */
+export const STALE_DAYS = 7;
 /** Hours after Vanshika's approval email before the founder hears again. */
 export const ESCALATE_HOURS = 12;
 
@@ -113,6 +119,10 @@ export interface FellowRow {
   onboardingMailAt: string | null;
   /** Their first story in the Talk tab of their page, or null: they haven't started talking to it. */
   talkedAt: string | null;
+  /** Their latest story, or null. */
+  lastStoryAt: string | null;
+  /** When the team last wrote a post or draft for them, or null. */
+  lastWrittenAt: string | null;
 }
 export interface PostRow {
   id: number; creatorId: number; title: string; due: string;
@@ -195,9 +205,14 @@ export function onboarding(s: Snapshot, f: FellowRow): { active: boolean; day: n
 /** Fellows whose replies the inbox watches: onboarding still on, or a nudge in the last 14 days. */
 export function replyWatch(s: Snapshot) {
   const since = s.now.getTime() - 14 * 86400000;
-  return s.fellows.filter((f) => f.email && f.onboardingMailAt && (onboarding(s, f).active
-    || s.log.some((l) => l.kind === "onboard-nudge" && l.creatorId === f.id && Date.parse(l.sentAt ?? l.createdAt) > since)))
-    .map((f) => ({ id: f.id, name: f.name, email: f.email!, since: f.onboardingMailAt! }));
+  const nudged = (f: FellowRow, kind: Kind) => s.log.some((l) => l.kind === kind && l.creatorId === f.id && Date.parse(l.sentAt ?? l.createdAt) > since);
+  const out: { id: number; name: string; email: string; since: string; which: "onboard" | "refill" }[] = [];
+  for (const f of s.fellows) {
+    if (!f.email) continue;
+    if (f.onboardingMailAt && !f.talkedAt && (onboarding(s, f).active || nudged(f, "onboard-nudge"))) out.push({ id: f.id, name: f.name, email: f.email, since: f.onboardingMailAt, which: "onboard" });
+    else if (f.lastStoryAt && (refill(s, f).active || nudged(f, "refill-nudge"))) out.push({ id: f.id, name: f.name, email: f.email, since: f.lastStoryAt, which: "refill" });
+  }
+  return out;
 }
 const TALK_LINE = "Open your page, go to the Talk tab and tell it a few stories about your work, your college or your internships. Your posts are written from what you tell it, so nothing can be written for you until you do.";
 export const ONBOARD_SUBJECT = "Start talking to your fellowship page";
@@ -217,10 +232,51 @@ export function composeOnboard(s: Snapshot, creatorId: number): Email | null {
     ].join("\n"),
   };
 }
-export function composeOnboardAlert(f: { name: string }, reply: string): Email {
+export function composeOnboardAlert(f: { name: string }, reply: string, which: "onboard" | "refill" = "onboard"): Email {
   return {
-    subject: `${f.name} replied to the dashboard reminder`,
-    text: [`${f.name} replied to the reminder to start talking to their fellowship page:`, "", reply.trim() ? `"${reply.trim()}"` : "(an empty reply)", "", "The daily reminders to them have stopped. Reply to this email to answer them."].join("\n"),
+    subject: `${f.name} replied to the ${which === "refill" ? "new stories" : "dashboard"} reminder`,
+    text: [`${f.name} replied to the reminder to ${which === "refill" ? "tell their fellowship page new stories" : "start talking to their fellowship page"}:`, "", reply.trim() ? `"${reply.trim()}"` : "(an empty reply)", "", "The daily reminders to them have stopped. Reply to this email to answer them."].join("\n"),
+  };
+}
+
+// ---------------------------------------------------------------- out of stories
+/** Posts and drafts written for a fellow, due from today through the next 6 days. */
+export const writtenAhead = (s: Snapshot, f: FellowRow) => {
+  const today = ist(s.now).date, end = addDays(today, 6);
+  return s.posts.filter((p) => p.creatorId === f.id && p.due >= today && p.due <= end && p.status === "ready").length
+    + s.drafts.filter((d) => d.creatorId === f.id && d.due >= today && d.due <= end).length;
+};
+/**
+ * Whether a fellow who used to talk to their page has stopped, so the second sequence goes: stories before, none
+ * new for STALE_DAYS, posts written since their last story, fewer than a week's posts ahead, and no reply since
+ * their last story. A new story ends it (and starts the clock again).
+ */
+export function refill(s: Snapshot, f: FellowRow): { active: boolean; day: number; why: string } {
+  const last = f.lastStoryAt;
+  const nudges = s.log.filter((l) => l.kind === "refill-nudge" && l.creatorId === f.id && (l.status === "sent" || l.status === "merged") && last && l.createdAt > last).length;
+  const replied = last && s.log.some((l) => l.kind === "onboard-reply" && l.creatorId === f.id && l.createdAt > last);
+  const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !last ? "hasn't talked to their page yet"
+    : s.now.getTime() - Date.parse(last) < STALE_DAYS * 86400000 ? "told their page a story in the last week"
+    : !(f.lastWrittenAt && f.lastWrittenAt > last) ? "no posts written since their last story"
+    : writtenAhead(s, f) >= f.postsPerWeek ? "a week's posts are written ahead" : replied ? "replied" : "";
+  return { active: !why, day: nudges + 1, why: why || "out of stories" };
+}
+const REFILL_LINE = "Open your page, go to the Talk tab and tell it a few new stories: something from this week, a project, an internship, a conversation that stuck with you.";
+export const REFILL_SUBJECT = "Your posts need new stories";
+export function composeRefill(s: Snapshot, creatorId: number): Email | null {
+  const f = s.fellows.find((x) => x.id === creatorId);
+  if (!f) return null;
+  const r = refill(s, f);
+  if (!r.active) return null;
+  const url = pageUrl(f);
+  return {
+    subject: REFILL_SUBJECT,
+    text: [
+      `Hi ${firstName(f.name)},`, "",
+      r.day === 1 ? "We've written posts from the stories you've told your fellowship page so far, and nothing new has come in for over a week, so we're running out of stories for your next posts." : "Just a reminder: we're out of new stories for your next posts.",
+      "", REFILL_LINE, ...(url ? ["", url] : []), "",
+      "It takes about 10 minutes. If you're stuck or have a question, just reply to this email.", "", "Team Studojo",
+    ].join("\n"),
   };
 }
 
@@ -323,6 +379,11 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
       if (!onboarding(s, f).active || ist(new Date(f.onboardingMailAt!)).date >= today || dayEmail(f.id)) continue;
       add({ key: `onboard:${today}:${f.id}`, kind: "onboard-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot() });
     }
+    // Out of stories: the same slot and the same rules, its own wording.
+    for (const f of s.fellows) {
+      if (!refill(s, f).active || dayEmail(f.id)) continue;
+      add({ key: `refill:${today}:${f.id}`, kind: "refill-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot() });
+    }
   }
   return out;
 }
@@ -354,7 +415,7 @@ export const missedPosts = (s: Snapshot, creatorId: number, date: string) => s.p
  * A fellow email as it goes out: today's posts still not up, plus any day the founder asked to be reminded of.
  * Null when there is nothing left to remind them of (they posted in the meantime).
  */
-export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[]; onboard: boolean } | null {
+export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[]; onboard: boolean; refill: boolean } | null {
   const f = s.fellows.find((x) => x.id === creatorId);
   if (!f || f.friend) return null;
   const today = ist(s.now).date;
@@ -376,9 +437,11 @@ export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed",
   // Still onboarding, and the nudges have started: the day's "talk to your page" line rides in this email.
   const onboard = kind === "fellow-day" && onboarding(s, f).active && ist(new Date(f.onboardingMailAt!)).date < today;
   if (onboard) lines.push("", `One more thing: you haven't started talking to your fellowship page yet. ${TALK_LINE}`);
+  const refilling = kind === "fellow-day" && !onboard && refill(s, f).active;
+  if (refilling) lines.push("", `One more thing: we're running out of stories for your next posts. ${REFILL_LINE}`);
   lines.push("", "Team Studojo");
   const subject = todays.length ? (todays.length === 1 ? "Your post for today" : "Your posts for today") : (missed.length === 1 ? `Your post for ${DOWL[dowOf(missed[0].day)]} isn't up yet` : "Your posts that aren't up yet");
-  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missed.map((m) => m.day))] : [], onboard };
+  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missed.map((m) => m.day))] : [], onboard, refill: refilling };
 }
 
 // ---------------------------------------------------------------- the team's emails

@@ -110,12 +110,14 @@ export async function loadSnapshot(now = new Date(), team?: R.Team | null): Prom
   const from = R.addDays(today, -10), to = R.addDays(today, 14);
   const fellows: R.FellowRow[] = (await rows(sql`
     SELECT c.id, c.full_name, c.email, c.whatsapp, c.slug, c.friend, c.plan, c.onboarding_mail_at,
-      (SELECT min(s.created_at) FROM ugc_creator_stories s WHERE s.creator_id = c.id) AS talked_at
+      (SELECT min(s.created_at) FROM ugc_creator_stories s WHERE s.creator_id = c.id) AS talked_at,
+      (SELECT max(s.created_at) FROM ugc_creator_stories s WHERE s.creator_id = c.id) AS last_story_at,
+      GREATEST((SELECT max(p.created_at) FROM ugc_creator_posts p WHERE p.creator_id = c.id), (SELECT max(d.created_at) FROM ugc_creator_drafts d WHERE d.creator_id = c.id)) AS last_written_at
     FROM ugc_creators c WHERE c.status = 'active' ORDER BY c.full_name
   `)).map((r) => ({
     id: Number(r.id), name: String(r.full_name ?? "").trim(), email: str(r.email)?.trim() || null, whatsapp: str(r.whatsapp), slug: str(r.slug),
     friend: r.friend === true || r.friend === "t" || r.friend === "true", postsPerWeek: planOf(r.plan)?.postsPerWeek ?? rules.postsPerWeek,
-    onboardingMailAt: iso(r.onboarding_mail_at), talkedAt: iso(r.talked_at),
+    onboardingMailAt: iso(r.onboarding_mail_at), talkedAt: iso(r.talked_at), lastStoryAt: iso(r.last_story_at), lastWrittenAt: iso(r.last_written_at),
   }));
   const posts: R.PostRow[] = (await rows(sql`
     SELECT p.id, p.creator_id, p.title, to_char(p.due_date, 'YYYY-MM-DD') AS due, p.status, p.post_url, p.rewrite_body, p.rewrite_at
@@ -336,9 +338,9 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
       ON CONFLICT (key) DO NOTHING RETURNING id`);
     if (!inserted.length) continue;
     news = true;
-    await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text), replyTo: w.email });
+    await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text, w.which), replyTo: w.email });
     // Anything still waiting to nudge them today is dropped.
-    await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind = 'onboard-nudge' AND creator_id = ${w.id} AND status = 'queued'`);
+    await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind IN ('onboard-nudge', 'refill-nudge') AND creator_id = ${w.id} AND status = 'queued'`);
   }
   return news;
 }
@@ -377,20 +379,23 @@ async function sendNextFellow(st: Settings, now: Date) {
   const snap = await loadSnapshot(now, st.team);
   const meta = (next.meta as Record<string, unknown>) ?? {};
   const kind = String(next.kind);
-  const c = kind === "onboard-nudge"
-    ? (() => { const e = R.composeOnboard(snap, Number(next.creator_id)); return e ? { email: e, merged: [] as string[], onboard: true } : null; })()
+  const nudge = (e: R.Email | null, which: "onboard" | "refill") => (e ? { email: e, merged: [] as string[], onboard: which === "onboard", refill: which === "refill" } : null);
+  const c = kind === "onboard-nudge" ? nudge(R.composeOnboard(snap, Number(next.creator_id)), "onboard")
+    : kind === "refill-nudge" ? nudge(R.composeRefill(snap, Number(next.creator_id)), "refill")
     : R.composeFellow(snap, kind as "fellow-day" | "fellow-missed", Number(next.creator_id), meta.reportDate ? String(meta.reportDate) : undefined);
   if (!c) {
-    await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', sent_at = NULL, error = ${kind === "onboard-nudge" ? "Started talking to their page, or replied, before it went out" : "Posted before the email went out"} WHERE id = ${id}`);
+    const why = kind === "onboard-nudge" ? "Started talking to their page, or replied, before it went out" : kind === "refill-nudge" ? "Told their page a new story, or replied, before it went out" : "Posted before the email went out";
+    await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', sent_at = NULL, error = ${why} WHERE id = ${id}`);
     return "skipped";
   }
   const to: R.Person = { key: `fellow-${next.creator_id}`, name: String(next.to_name), email: String(next.to_email) };
-  const r = await deliver(st, to, c.email, fellowReplyTo(c.onboard));
+  const r = await deliver(st, to, c.email, fellowReplyTo(c.onboard || c.refill));
   if (r.ok) {
     await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'sent', sent_to = ${r.sentTo}, sent_at = ${new Date()}, subject = ${c.email.subject}, body = ${c.email.text}, error = NULL WHERE id = ${id}`);
-    if (kind === "fellow-day" && c.onboard) {
+    if (kind === "fellow-day" && (c.onboard || c.refill)) {
+      const k = c.onboard ? "onboard" : "refill";
       await db.execute(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, status, mode, error, sent_at)
-        VALUES (${`onboard:${today}:${next.creator_id}`}, 'onboard-nudge', 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"In today's 10 am email"}, ${new Date()})
+        VALUES (${`${k}:${today}:${next.creator_id}`}, ${`${k}-nudge`}, 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"In today's 10 am email"}, ${new Date()})
         ON CONFLICT (key) DO NOTHING`);
     }
     for (const day of c.merged) {

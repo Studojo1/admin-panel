@@ -259,6 +259,36 @@ test("a new fellow's reply reaches the founder", () => {
   assert.match(e.text, /The daily reminders to them have stopped/);
 });
 
+test("out of stories: a fellow who stopped talking gets the second sequence, its own wording, daily at 11 am", () => {
+  const now = at("2026-12-01", "11:00");
+  const base = { onboardingMailAt: null, talkedAt: at("2026-11-10", "12:00").toISOString(), lastStoryAt: at("2026-11-20", "12:00").toISOString(), lastWrittenAt: at("2026-11-25", "12:00").toISOString() };
+  const f = fellow(5, "Sara Chavhan", base);
+  const posts = [post(51, 5, "2026-12-02")]; // 1 post ahead, plan is 5
+  const p = (o = {}, extra = {}) => R.plan(snap(o.now ?? now, { fellows: [{ ...f, ...o.f }], posts: o.posts ?? posts, ...extra })).filter((x) => x.kind === "refill-nudge");
+  assert.deepEqual(p().map((x) => x.key), ["refill:2026-12-01:5"]);
+  const e = R.composeRefill(snap(now, { fellows: [f], posts }), 5);
+  assert.equal(e.subject, R.REFILL_SUBJECT);
+  assert.match(e.text, /We've written posts from the stories you've told your fellowship page so far/);
+  assert.match(e.text, /tell it a few new stories/);
+  // Not when they told a story in the last 7 days, when no post was written since their last story, or a week is written ahead.
+  assert.equal(p({ f: { lastStoryAt: at("2026-11-27", "12:00").toISOString() } }).length, 0);
+  assert.equal(p({ f: { lastWrittenAt: at("2026-11-19", "12:00").toISOString() } }).length, 0);
+  assert.equal(p({ posts: [1, 2, 3, 4, 5].map((i) => post(60 + i, 5, R.addDays("2026-12-01", i - 1))) }).length, 0);
+  // Never talked: that's onboarding, not this.
+  assert.equal(p({ f: { talkedAt: null, lastStoryAt: null } }).length, 0);
+  // A reply since their last story stops it; a new story starts the clock again, and the old reply no longer counts.
+  const reply = { key: "onboard-reply:r", kind: "onboard-reply", status: "received", creatorId: 5, scheduledFor: null, sentAt: null, createdAt: at("2026-11-30", "18:00").toISOString(), meta: { text: "will do" } };
+  assert.equal(p({}, { log: [reply] }).length, 0);
+  assert.equal(p({ now: at("2026-12-20", "11:00"), f: { lastStoryAt: at("2026-12-05", "12:00").toISOString(), lastWrittenAt: at("2026-12-10", "12:00").toISOString() }, posts: [] }, { log: [reply] }).length, 1);
+  // The watch list follows them for replies; the founder's alert names the sequence.
+  assert.deepEqual(R.replyWatch(snap(now, { fellows: [f], posts })).map((w) => w.which), ["refill"]);
+  assert.match(R.composeOnboardAlert(f, "ok", "refill").subject, /new stories reminder/);
+  // With a 10 am post email that day, the line rides in it.
+  const c = R.composeFellow(snap(at("2026-12-02", "10:00"), { fellows: [f], posts }), "fellow-day", 5);
+  assert.equal(c.refill, true);
+  assert.match(c.email.text, /One more thing: we're running out of stories for your next posts\./);
+});
+
 test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test address, Off sends nothing, one tick at a time", () => {
   const src = readFileSync(new URL("../app/lib/fellowship-reminders.server.ts", import.meta.url), "utf8");
   assert.doesNotMatch(src, /gmail-direct|sendDirectGmail|teamSend/, "reminders never go through studojo@gmail.com");
@@ -272,7 +302,7 @@ test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test addre
   assert.match(src, /pg_try_advisory_lock/);
   assert.match(src, /R\.GAP\.min \* 60000/, "a fellow email waits for the gap after the last one");
   assert.match(src, /kind: "onboard-alert", audience: "team", to: snap\.team\.pranav[^\n]*replyTo: w\.email/, "the founder's alert answers straight to the fellow");
-  assert.match(src, /fellowReplyTo\(c\.onboard\)/, "an onboarding fellow's replies go to the inbox the server reads");
+  assert.match(src, /fellowReplyTo\(c\.onboard \|\| c\.refill\)/, "an onboarding or out-of-stories fellow's replies go to the inbox the server reads");
   const tick = readFileSync(new URL("../app/routes/api.fellowship-reminders-tick.tsx", import.meta.url), "utf8");
   assert.match(tick, /tokenOk\(request\.headers\.get\("x-reminder-token"\)\)/);
   assert.doesNotMatch(readFileSync(new URL("../app/lib/fellowship-reminders.ts", import.meta.url), "utf8"), /career-agent.*send|graph\.facebook/i, "no WhatsApp API");
