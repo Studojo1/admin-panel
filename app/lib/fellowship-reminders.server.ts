@@ -25,6 +25,10 @@ const iso = (v: unknown) => (v == null ? null : new Date(v as string | Date).toI
 
 export const SENDER = (process.env.FELLOWSHIP_REMINDER_SENDER || "pranav@support.studojo.com").trim();
 const LOCK_ID = 74210529;
+// Test sends are written down under their own keys ("test:..."), so switching to Live later sends everything for
+// real instead of treating what went to the test address as already sent.
+const TEST_PREFIX = "test:";
+const keyFor = (mode: R.Mode, key: string) => (mode === "test" ? TEST_PREFIX + key : key);
 
 // ---------------------------------------------------------------- tables
 let ready: Promise<void> | null = null;
@@ -104,9 +108,11 @@ export async function setMode(mode: unknown, by: string) {
 }
 
 // ---------------------------------------------------------------- what a tick sees
-export async function loadSnapshot(now = new Date(), team?: R.Team | null): Promise<R.Snapshot> {
+export async function loadSnapshot(now = new Date(), team?: R.Team | null, mode?: R.Mode): Promise<R.Snapshot> {
   await ensureReminderTables();
-  const who = team ?? (await settings()).team ?? R.teamOf("", "");
+  const st0 = team === undefined || mode === undefined ? await settings() : null;
+  const who = team ?? st0?.team ?? R.teamOf("", "");
+  const testing = (mode ?? st0?.mode) === "test";
   const rules = await programmeRules();
   const today = R.ist(now).date;
   const from = R.addDays(today, -10), to = R.addDays(today, 14);
@@ -137,8 +143,8 @@ export async function loadSnapshot(now = new Date(), team?: R.Team | null): Prom
   const log: R.LogRow[] = (await rows(sql`
     SELECT key, kind, status, creator_id, scheduled_for, sent_at, created_at, meta FROM fellowship_reminder_log
     WHERE created_at > now() - interval '21 days' OR status IN ('queued', 'sending', 'received') OR kind = 'approval'
-  `)).map((r) => ({
-    key: String(r.key), kind: r.kind as R.Kind, status: String(r.status), creatorId: r.creator_id == null ? null : Number(r.creator_id),
+  `)).filter((r) => String(r.key).startsWith(TEST_PREFIX) === testing).map((r) => ({
+    key: String(r.key).slice(testing ? TEST_PREFIX.length : 0), kind: r.kind as R.Kind, status: String(r.status), creatorId: r.creator_id == null ? null : Number(r.creator_id),
     scheduledFor: iso(r.scheduled_for), sentAt: iso(r.sent_at), createdAt: iso(r.created_at)!, meta: (r.meta as Record<string, unknown>) ?? null,
   }));
   return { now, team: who, postingDays: rules.postingDays, fellows, posts, drafts, log };
@@ -297,7 +303,7 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     return false;
   }
   const today = R.ist(now).date;
-  const seen = async (key: string) => (await rows(sql`SELECT 1 FROM fellowship_reminder_log WHERE key = ${key}`)).length > 0;
+  const seen = async (key: string) => (await rows(sql`SELECT 1 FROM fellowship_reminder_log WHERE key = ${keyFor(st.mode, key)}`)).length > 0;
   const idOf = (parsed: ReturnType<typeof R.parseMessage>, uid: string) => (parsed.headers["message-id"] || `uid-${uid}`).replace(/[<>\s]/g, "");
   let news = false;
 
@@ -311,13 +317,13 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     const text = R.replyText(parsed.text).slice(0, 500);
     if (!reportDate || !R.asksForReminder(text)) {
       await db.execute(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, status, mode, error, meta)
-        VALUES (${key}, 'reminder-request', 'team', ${snap.team.pranav.name}, ${snap.team.pranav.email}, 'ignored', ${st.mode}, ${reportDate ? "Not a request to send reminders" : "Not a reply to a posting report"}, ${JSON.stringify({ text, reportDate })}::jsonb)
+        VALUES (${keyFor(st.mode, key)}, 'reminder-request', 'team', ${snap.team.pranav.name}, ${snap.team.pranav.email}, 'ignored', ${st.mode}, ${reportDate ? "Not a request to send reminders" : "Not a reply to a posting report"}, ${JSON.stringify({ text, reportDate })}::jsonb)
         ON CONFLICT (key) DO NOTHING`);
       continue;
     }
     const who = R.notPostedOn(snap, reportDate).filter((x) => x.fellow.email);
     const inserted = await rows(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, status, mode, meta)
-      VALUES (${key}, 'reminder-request', 'team', ${snap.team.pranav.name}, ${snap.team.pranav.email}, 'received', ${st.mode}, ${JSON.stringify({ text, reportDate, creatorIds: who.map((x) => x.fellow.id) })}::jsonb)
+      VALUES (${keyFor(st.mode, key)}, 'reminder-request', 'team', ${snap.team.pranav.name}, ${snap.team.pranav.email}, 'received', ${st.mode}, ${JSON.stringify({ text, reportDate, creatorIds: who.map((x) => x.fellow.id) })}::jsonb)
       ON CONFLICT (key) DO NOTHING RETURNING id`);
     if (!inserted.length) continue;
     news = true;
@@ -336,7 +342,7 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     if (await seen(key)) continue;
     const text = R.replyText(parsed.text).slice(0, 2000);
     const inserted = await rows(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, subject, status, mode, meta)
-      VALUES (${key}, 'onboard-reply', 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text })}::jsonb)
+      VALUES (${keyFor(st.mode, key)}, 'onboard-reply', 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text })}::jsonb)
       ON CONFLICT (key) DO NOTHING RETURNING id`);
     if (!inserted.length) continue;
     news = true;
@@ -351,7 +357,7 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
 async function sendTeam(st: Settings, p: R.Planned) {
   const claimed = await rows(sql`
     INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, post_id, subject, body, status, mode, error, meta)
-    VALUES (${p.key}, ${p.kind}, 'team', ${p.to.name}, ${p.to.email}, ${p.creatorId ?? null}, ${p.postId ?? null}, ${p.email?.subject ?? null}, ${p.email?.text ?? null},
+    VALUES (${keyFor(st.mode, p.key)}, ${p.kind}, 'team', ${p.to.name}, ${p.to.email}, ${p.creatorId ?? null}, ${p.postId ?? null}, ${p.email?.subject ?? null}, ${p.email?.text ?? null},
       ${p.skip || !p.email ? "skipped" : "sending"}, ${st.mode}, ${p.skip ?? null}, ${p.meta ? JSON.stringify(p.meta) : null}::jsonb)
     ON CONFLICT (key) DO NOTHING RETURNING id
   `);
@@ -378,7 +384,7 @@ async function sendNextFellow(st: Settings, now: Date) {
   `))[0];
   if (!next) return "none";
   const id = Number(next.id);
-  const snap = await loadSnapshot(now, st.team);
+  const snap = await loadSnapshot(now, st.team, st.mode);
   const meta = (next.meta as Record<string, unknown>) ?? {};
   const kind = String(next.kind);
   const nudge = (e: R.Email | null, which: "onboard" | "refill") => (e ? { email: e, merged: [] as string[], onboard: which === "onboard", refill: which === "refill" } : null);
@@ -397,12 +403,12 @@ async function sendNextFellow(st: Settings, now: Date) {
     if (kind === "fellow-day" && (c.onboard || c.refill)) {
       const k = c.onboard ? "onboard" : "refill";
       await db.execute(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, status, mode, error, sent_at)
-        VALUES (${`${k}:${today}:${next.creator_id}`}, ${`${k}-nudge`}, 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"In today's 10 am email"}, ${new Date()})
+        VALUES (${keyFor(st.mode, `${k}:${today}:${next.creator_id}`)}, ${`${k}-nudge`}, 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"In today's 10 am email"}, ${new Date()})
         ON CONFLICT (key) DO NOTHING`);
     }
     for (const day of c.merged) {
       await db.execute(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, status, mode, error, meta, sent_at)
-        VALUES (${`fellow-missed:${day}:${next.creator_id}`}, 'fellow-missed', 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"Folded into today's 10 am email"}, ${JSON.stringify({ reportDate: day })}::jsonb, ${new Date()})
+        VALUES (${keyFor(st.mode, `fellow-missed:${day}:${next.creator_id}`)}, 'fellow-missed', 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"Folded into today's 10 am email"}, ${JSON.stringify({ reportDate: day })}::jsonb, ${new Date()})
         ON CONFLICT (key) DO NOTHING`);
     }
     return "sent";
@@ -426,15 +432,15 @@ export async function tick(now = new Date()) {
     const got = (await client.query("SELECT pg_try_advisory_lock($1) AS ok", [LOCK_ID])).rows[0]?.ok === true;
     if (!got) return { mode: st.mode, ran: false, busy: true };
     try {
-      let snap = await loadSnapshot(now, st.team);
-      if (await checkInbox(st, snap, now)) snap = await loadSnapshot(now, st.team);
+      let snap = await loadSnapshot(now, st.team, st.mode);
+      if (await checkInbox(st, snap, now)) snap = await loadSnapshot(now, st.team, st.mode);
       const done: Record<string, number> = {};
       const count = (k: string | null) => { if (k) done[k] = (done[k] ?? 0) + 1; };
       for (const p of R.plan(snap)) {
         if (p.audience === "team") { count(await sendTeam(st, p)); continue; }
         const q = await rows(sql`
           INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, status, mode, scheduled_for, meta)
-          VALUES (${p.key}, ${p.kind}, 'fellows', ${p.to.name}, ${p.to.email}, ${p.creatorId ?? null}, 'queued', ${st.mode}, ${p.scheduledFor ?? now}, ${p.meta ? JSON.stringify(p.meta) : null}::jsonb)
+          VALUES (${keyFor(st.mode, p.key)}, ${p.kind}, 'fellows', ${p.to.name}, ${p.to.email}, ${p.creatorId ?? null}, 'queued', ${st.mode}, ${p.scheduledFor ?? now}, ${p.meta ? JSON.stringify(p.meta) : null}::jsonb)
           ON CONFLICT (key) DO NOTHING RETURNING id
         `);
         if (q.length) count("queued");
@@ -459,7 +465,7 @@ export function tokenOk(got: string | null) {
 // ---------------------------------------------------------------- the page
 export async function reminderView(now = new Date()) {
   const st = await settings();
-  const s = await loadSnapshot(now, st.team);
+  const s = await loadSnapshot(now, st.team, st.mode);
   const log: R.ViewLogRow[] = (await rows(sql`
     SELECT id, key, kind, audience, to_name, to_email, sent_to, subject, body, status, mode, scheduled_for, sent_at, error, created_at, meta
     FROM fellowship_reminder_log
