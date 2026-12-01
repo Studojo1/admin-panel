@@ -25,6 +25,8 @@ jobs:
       # EMAIL-PAUSE (29 Oct 2026): the app's own email stays held unless
       # EMAILS_PAUSED=0.
       - run: node --test scripts/email-pause.test.mjs
+      # FELLOWSHIP REMINDERS (29 Nov 2026): the founder's design rule by rule, the switch, Azure as the sender.
+      - run: node --test scripts/fellowship-reminders.test.mjs
       # Stu tracking (2 Nov 2026): IST days, the sign-up cohort, truth over the
       # journey log, nested gates, the 2% self-check, retention.
       - run: node --test scripts/stu-model.test.mjs

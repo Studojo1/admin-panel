@@ -1,0 +1,58 @@
+/* The fellowship reminders (/fellowship-program/reminders). Builds on the calendar's tokens and pieces
+   (fellowship-calendar.css) and the dashboard's page frame (fellowship-program.css); everything here is .fx .fr-*.
+   The two halves are told apart by colour: blue for the team, green for fellows. */
+.fx .fr { --team: #0A66C2; --team-tint: #E8F1FB; --fellows: #1E8E3E; --fellows-tint: #E6F4EA; }
+
+/* the switch */
+.fx .fr-switch { padding: 20px 24px; display: grid; gap: 14px; border-top: 4px solid #C7C7CC; }
+.fx .fr-switch.fr-mode-test { border-top-color: var(--warn); }
+.fx .fr-switch.fr-mode-live { border-top-color: var(--good); }
+.fx .fr-switch-row { display: flex; justify-content: space-between; align-items: center; gap: 12px 24px; flex-wrap: wrap; }
+.fx .fr-seg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: #E8E8ED; }
+.fx .fr-seg button { min-height: 34px; padding: 0 18px; border: 0; border-radius: 999px; background: none; color: var(--ink-2); font-weight: 650; font-size: 14px; }
+.fx .fr-seg button:hover:not(.on):not(:disabled) { color: var(--ink); }
+.fx .fr-seg button.on { background: var(--card); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .14); }
+.fx .fr-seg button.fr-seg-test { color: var(--warn); }
+.fx .fr-seg button.fr-seg-live { color: var(--good); }
+.fx .fr-seg-sm button { min-height: 30px; padding: 0 14px; font-size: 13px; }
+.fx .fr-confirm { display: flex; justify-content: space-between; align-items: center; gap: 10px 16px; flex-wrap: wrap; padding: 12px 14px; border-radius: var(--r-sm); background: var(--good-tint); }
+.fx .fr-confirm p { margin: 0; }
+.fx .fr-confirm-actions { display: flex; gap: 8px; }
+.fx .fr-err { margin: 0; color: var(--bad); font-weight: 600; }
+.fx .fr-health { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-3); }
+.fx .fr-health li { display: inline-flex; align-items: center; gap: 7px; }
+.fx .fr-health li::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--good); flex: none; }
+.fx .fr-health li.bad { color: var(--bad); }
+.fx .fr-health li.bad::before { background: var(--bad); }
+
+/* the two halves */
+.fx .fr-halves { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.fx .fr-half { padding: 0 0 10px; display: grid; gap: 4px; align-content: start; overflow: hidden; }
+.fx .fr-half-head { padding: 18px 22px 14px; display: grid; gap: 4px; justify-items: start; }
+.fx .fr-team .fr-half-head { background: var(--team-tint); border-bottom: 1px solid #CFE2F6; }
+.fx .fr-fellows .fr-half-head { background: var(--fellows-tint); border-bottom: 1px solid #CDE9D5; }
+.fx .fr-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: #fff; white-space: nowrap; }
+.fx .fr-tag-team { background: var(--team); }
+.fx .fr-tag-fellows { background: var(--fellows); }
+
+/* what went out: one list per half */
+.fx .fr-sent { list-style: none; margin: 0; padding: 0 12px; display: grid; }
+.fx .fr-sent li { border-bottom: 1px solid var(--line); }
+.fx .fr-sent li:last-child { border-bottom: 0; }
+.fx .fr-sent-row { width: 100%; display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 11px 10px; border: 0; border-radius: 10px; background: none; text-align: left; }
+.fx .fr-sent-row:hover, .fx .fr-sent li.open .fr-sent-row { background: var(--sunk); }
+.fx .fr-sent-main { display: grid; gap: 2px; min-width: 0; }
+.fx .fr-sent-main b { font-weight: 600; }
+.fx .fr-sent-main small { color: var(--ink-3); font-size: 12.5px; overflow-wrap: anywhere; }
+.fx .fr-sent-side { display: grid; justify-items: end; gap: 3px; flex: none; }
+.fx .fr-sent-side small { color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.fx .fr-sent-body { margin: 0 10px 12px; padding: 12px 14px; border-radius: var(--r-sm); background: var(--sunk); white-space: pre-wrap; font: 13px/1.5 var(--sans); color: var(--ink-2); }
+
+@media (max-width: 980px) {
+  .fx .fr-halves { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  .fx .fr-switch { padding: 16px; }
+  .fx .fr-half-head { padding-left: 16px; padding-right: 16px; }
+  .fx .fr-sent { padding: 0 4px; }
+}

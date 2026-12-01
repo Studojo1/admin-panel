@@ -1,0 +1,47 @@
+# FELLOWSHIP REMINDERS (29 Nov 2026): every two minutes, ask the admin panel to send what is due
+# (app/lib/fellowship-reminders.server.ts). The founder's switch on /fellowship-program/reminders decides whether
+# anything goes out; with it Off, a tick only records that it ran. Applied by .github/workflows/deploy.yml.
+# Pause it completely with: kubectl -n studojo patch cronjob fellowship-reminders-tick -p '{"spec":{"suspend":true}}'
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: fellowship-reminders-tick
+  namespace: studojo
+  labels:
+    app: fellowship-reminders-tick
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 100
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 110
+      ttlSecondsAfterFinished: 600
+      template:
+        metadata:
+          labels:
+            app: fellowship-reminders-tick
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: tick
+              image: curlimages/curl:8.10.1
+              env:
+                - name: TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: app-secrets
+                      key: fellowship-reminder-token
+              command:
+                - sh
+                - -c
+                - 'curl -fsS -m 100 -X POST -H "x-reminder-token: $TOKEN" http://admin-panel.studojo.svc.cluster.local:3001/api/fellowship-reminders/tick'
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  memory: 64Mi
