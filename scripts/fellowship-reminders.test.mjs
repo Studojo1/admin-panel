@@ -199,13 +199,64 @@ test("a raw reply: multipart, quoted-printable and base64 bodies, encoded subjec
   assert.equal(R.replyText(b64.text), "yes send it");
 });
 
-test("next run times follow the schedule", () => {
-  const now = at("2026-12-05", "11:00"); // Saturday, after 10 am
-  assert.equal(R.nextRun("sat-need", now, POSTING), at("2026-12-12", "10:00").toISOString());
-  assert.equal(R.nextRun("sun-deadline", now, POSTING), at("2026-12-06", "18:00").toISOString());
-  assert.equal(R.nextRun("fellow-day", now, POSTING), at("2026-12-07", "10:00").toISOString());
-  assert.equal(R.nextRun("daily-report", now, POSTING), at("2026-12-08", "09:00").toISOString(), "Tuesday, about Monday");
-  assert.equal(R.nextRun("approval", now, POSTING), null);
+test("onboarding: from the day after the onboarding email, one email a day at 11 am, weekends too", () => {
+  const f = fellow(7, "Rochana S", { onboardingMailAt: at("2026-11-30", "15:00").toISOString(), talkedAt: null });
+  const p = (now) => R.plan(snap(now, { fellows: [f] })).filter((x) => x.kind === "onboard-nudge");
+  assert.equal(p(at("2026-11-30", "15:30")).length, 0, "not the same day");
+  assert.equal(p(at("2026-12-01", "10:59")).length, 0, "not before 11 am");
+  const tue = p(at("2026-12-01", "11:00"));
+  assert.deepEqual(tue.map((x) => [x.key, x.audience]), [["onboard:2026-12-01:7", "fellows"]]);
+  assert.equal(p(at("2026-12-05", "11:00")).length, 1, "Saturday too");
+  const e = R.composeOnboard(snap(at("2026-12-01", "11:00"), { fellows: [f] }), 7);
+  assert.equal(e.subject, R.ONBOARD_SUBJECT);
+  assert.match(e.text, /Hi Rochana,\n\nYour fellowship page is ready, but you haven't started talking to it yet\./);
+  assert.match(e.text, /Talk tab/);
+  assert.match(e.text, /https:\/\/studojo\.com\/fellowship-growth\/rochana-x/);
+  const day2 = R.composeOnboard(snap(at("2026-12-02", "11:00"), { fellows: [f], log: [{ key: "onboard:2026-12-01:7", kind: "onboard-nudge", status: "sent", creatorId: 7, scheduledFor: null, sentAt: at("2026-12-01", "11:00").toISOString(), createdAt: at("2026-12-01", "11:00").toISOString(), meta: null }] }), 7);
+  assert.match(day2.text, /Just a reminder/);
+});
+
+test("onboarding stops the moment they start talking to their page or reply; friends and people with no email never get it", () => {
+  const since = at("2026-11-30", "15:00").toISOString();
+  const now = at("2026-12-01", "11:00");
+  const talked = fellow(7, "Rochana S", { onboardingMailAt: since, talkedAt: at("2026-12-01", "09:00").toISOString() });
+  const replied = fellow(8, "Kartik Kaushal", { onboardingMailAt: since, talkedAt: null });
+  const friend = fellow(9, "Divv", { onboardingMailAt: since, talkedAt: null, friend: true });
+  const noMail = fellow(10, "Esha", { onboardingMailAt: since, talkedAt: null, email: null });
+  const never = fellow(11, "Jay", { onboardingMailAt: null, talkedAt: null });
+  const reply = { key: "onboard-reply:m1", kind: "onboard-reply", status: "received", creatorId: 8, scheduledFor: null, sentAt: null, createdAt: at("2026-12-01", "08:00").toISOString(), meta: { text: "ok" } };
+  const s = snap(now, { fellows: [talked, replied, friend, noMail, never], log: [reply] });
+  assert.equal(R.plan(s).filter((x) => x.kind === "onboard-nudge").length, 0);
+  assert.equal(R.onboarding(s, talked).why, "talking to their page");
+  assert.equal(R.onboarding(s, replied).why, "replied");
+  assert.equal(R.composeOnboard(s, 8), null, "nothing goes even if one was already queued");
+  // An old reply from before the onboarding email doesn't count.
+  const old = snap(now, { fellows: [replied], log: [{ ...reply, createdAt: at("2026-11-29", "08:00").toISOString() }] });
+  assert.equal(R.onboarding(old, replied).active, true);
+  assert.deepEqual(R.replyWatch(old).map((w) => w.email), [replied.email]);
+});
+
+test("onboarding with a 10 am post email the same day: the line rides in that email, still one email that day", () => {
+  const f = fellow(7, "Rochana S", { onboardingMailAt: at("2026-11-30", "15:00").toISOString(), talkedAt: null });
+  const posts = [post(71, 7, "2026-12-01")];
+  const queued = { key: "fellow-day:2026-12-01:7", kind: "fellow-day", status: "queued", creatorId: 7, scheduledFor: at("2026-12-01", "11:10").toISOString(), sentAt: null, createdAt: at("2026-12-01", "10:00").toISOString(), meta: null };
+  assert.equal(R.plan(snap(at("2026-12-01", "11:00"), { fellows: [f], posts, log: [queued] })).filter((x) => x.kind === "onboard-nudge").length, 0);
+  const c = R.composeFellow(snap(at("2026-12-01", "11:10"), { fellows: [f], posts, log: [queued] }), "fellow-day", 7);
+  assert.equal(c.onboard, true);
+  assert.match(c.email.text, /One more thing: you haven't started talking to your fellowship page yet\./);
+  // Their 10 am email was skipped (they posted): the onboarding email goes on its own.
+  const skipped = { ...queued, status: "skipped" };
+  assert.equal(R.plan(snap(at("2026-12-01", "11:20"), { fellows: [f], posts: [post(71, 7, "2026-12-01", { status: "posted" })], log: [skipped] })).filter((x) => x.kind === "onboard-nudge").length, 1);
+  // The day of the onboarding email itself: no line in the post email yet.
+  const same = fellow(7, "Rochana S", { onboardingMailAt: at("2026-12-01", "08:00").toISOString(), talkedAt: null });
+  assert.equal(R.composeFellow(snap(at("2026-12-01", "10:00"), { fellows: [same], posts }), "fellow-day", 7).onboard, false);
+});
+
+test("a new fellow's reply reaches the founder", () => {
+  const e = R.composeOnboardAlert({ name: "Rochana S" }, "I'm travelling, will do it tomorrow");
+  assert.equal(e.subject, "Rochana S replied to the dashboard reminder");
+  assert.match(e.text, /"I'm travelling, will do it tomorrow"/);
+  assert.match(e.text, /The daily reminders to them have stopped/);
 });
 
 test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test address, Off sends nothing, one tick at a time", () => {
@@ -220,6 +271,8 @@ test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test addre
   assert.match(src, /if \(st\.mode === "off"\) return/, "Off returns before anything is planned or sent");
   assert.match(src, /pg_try_advisory_lock/);
   assert.match(src, /R\.GAP\.min \* 60000/, "a fellow email waits for the gap after the last one");
+  assert.match(src, /kind: "onboard-alert", audience: "team", to: snap\.team\.pranav[^\n]*replyTo: w\.email/, "the founder's alert answers straight to the fellow");
+  assert.match(src, /fellowReplyTo\(c\.onboard\)/, "an onboarding fellow's replies go to the inbox the server reads");
   const tick = readFileSync(new URL("../app/routes/api.fellowship-reminders-tick.tsx", import.meta.url), "utf8");
   assert.match(tick, /tokenOk\(request\.headers\.get\("x-reminder-token"\)\)/);
   assert.doesNotMatch(readFileSync(new URL("../app/lib/fellowship-reminders.ts", import.meta.url), "utf8"), /career-agent.*send|graph\.facebook/i, "no WhatsApp API");

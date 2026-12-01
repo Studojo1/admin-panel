@@ -14,15 +14,20 @@
 //    system post into a group it didn't create.
 //  - 9 pm on posting days: who still hasn't posted, with the WhatsApp message to send each of them by hand. The
 //    founder: never through career-agent's WhatsApp number.
+//  - A new fellow replies to the onboarding nudge below: the founder is emailed with their reply.
 // For fellows: one email at 10 am on a posting day, only to those whose post isn't up, one at a time with 4 to 6
 // minutes between any two. A friend of the team gets nothing (FRIEND_NOTE in fellowship.server.ts).
+// Onboarding (1 Dec 2026): once a new fellow's onboarding email has gone (ugc_creators.onboarding_mail_at, set when
+// it is sent), one email a day from the next day at 11 am until they start talking to their page (their first story
+// in the Talk tab) or reply. The moment they reply, the daily emails stop and the founder is emailed.
 // Nothing is sent until the founder switches the page to Test (every email to the test address) or Live.
 
 export type Mode = "off" | "test" | "live";
 export type Audience = "team" | "fellows";
 export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
-  | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed";
+  | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
+  | "onboard-nudge" | "onboard-reply" | "onboard-alert";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -50,9 +55,10 @@ export const AT = {
   saturday: 10 * 60,
   sunday: 18 * 60, // 6 pm
   whatsapp: 21 * 60, // 9 pm
+  onboarding: 11 * 60, // 11 am, every day
 } as const;
 /** How long after its time a job still runs, if the server was down at the time. */
-const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150 } as const;
+const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150, onboarding: 420 } as const;
 /** Minutes between any two fellow emails: a random gap in this range. */
 export const GAP = { min: 4, max: 6 } as const;
 /** Hours after Vanshika's approval email before the founder hears again. */
@@ -103,6 +109,10 @@ export interface FellowRow {
   friend: boolean;
   /** Their own plan's posts a week, or the programme's. */
   postsPerWeek: number;
+  /** When their onboarding email went (the nudges start the next day), or null. */
+  onboardingMailAt: string | null;
+  /** Their first story in the Talk tab of their page, or null: they haven't started talking to it. */
+  talkedAt: string | null;
 }
 export interface PostRow {
   id: number; creatorId: number; title: string; due: string;
@@ -170,6 +180,50 @@ export function pendingVersions(s: Snapshot) {
 }
 export const versionKey = (p: PostRow) => `approval:${p.id}:${Date.parse(p.rewriteAt ?? "")}`;
 
+// ---------------------------------------------------------------- onboarding
+/** Their replies since the onboarding email (each reply the inbox read is a log row). */
+const repliesOf = (s: Snapshot, f: FellowRow) => s.log.filter((l) => l.kind === "onboard-reply" && l.creatorId === f.id && f.onboardingMailAt && l.createdAt >= f.onboardingMailAt);
+/**
+ * Whether a fellow still gets the daily "talk to your dashboard" email, and which day this would be: after their
+ * onboarding email, until their first story or their first reply.
+ */
+export function onboarding(s: Snapshot, f: FellowRow): { active: boolean; day: number; why: string } {
+  const nudges = s.log.filter((l) => l.kind === "onboard-nudge" && l.creatorId === f.id && (l.status === "sent" || l.status === "merged") && f.onboardingMailAt && l.createdAt >= f.onboardingMailAt).length;
+  const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !f.onboardingMailAt ? "no onboarding email yet" : f.talkedAt ? "talking to their page" : repliesOf(s, f).length ? "replied" : "";
+  return { active: !why, day: nudges + 1, why: why || "waiting for them to start" };
+}
+/** Fellows whose replies the inbox watches: onboarding still on, or a nudge in the last 14 days. */
+export function replyWatch(s: Snapshot) {
+  const since = s.now.getTime() - 14 * 86400000;
+  return s.fellows.filter((f) => f.email && f.onboardingMailAt && (onboarding(s, f).active
+    || s.log.some((l) => l.kind === "onboard-nudge" && l.creatorId === f.id && Date.parse(l.sentAt ?? l.createdAt) > since)))
+    .map((f) => ({ id: f.id, name: f.name, email: f.email!, since: f.onboardingMailAt! }));
+}
+const TALK_LINE = "Open your page, go to the Talk tab and tell it a few stories about your work, your college or your internships. Your posts are written from what you tell it, so nothing can be written for you until you do.";
+export const ONBOARD_SUBJECT = "Start talking to your fellowship page";
+export function composeOnboard(s: Snapshot, creatorId: number): Email | null {
+  const f = s.fellows.find((x) => x.id === creatorId);
+  if (!f) return null;
+  const o = onboarding(s, f);
+  if (!o.active) return null;
+  const url = pageUrl(f);
+  return {
+    subject: ONBOARD_SUBJECT,
+    text: [
+      `Hi ${firstName(f.name)},`, "",
+      o.day === 1 ? "Your fellowship page is ready, but you haven't started talking to it yet." : "Just a reminder: you haven't started talking to your fellowship page yet.",
+      "", TALK_LINE, ...(url ? ["", url] : []), "",
+      "It takes about 10 minutes. If you're stuck or have a question, just reply to this email.", "", "Team Studojo",
+    ].join("\n"),
+  };
+}
+export function composeOnboardAlert(f: { name: string }, reply: string): Email {
+  return {
+    subject: `${f.name} replied to the dashboard reminder`,
+    text: [`${f.name} replied to the reminder to start talking to their fellowship page:`, "", reply.trim() ? `"${reply.trim()}"` : "(an empty reply)", "", "The daily reminders to them have stopped. Reply to this email to answer them."].join("\n"),
+  };
+}
+
 // ---------------------------------------------------------------- what to send now
 export interface Email { subject: string; text: string }
 export interface Planned {
@@ -181,6 +235,8 @@ export interface Planned {
   skip?: string;
   email?: Email;
   meta?: Record<string, unknown>;
+  /** Where a reply goes, when not the usual address for its kind. */
+  replyTo?: string;
 }
 const inWindow = (minutes: number, start: number, late: number) => minutes >= start && minutes < start + late;
 
@@ -259,6 +315,15 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
     if (willMerge) continue;
     add({ key: `fellow-missed:${ask.reportDate}:${f.id}`, kind: "fellow-missed", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email }, creatorId: f.id, scheduledFor: nextSlot(), meta: { reportDate: ask.reportDate } });
   }
+  // Onboarding: one email a day from the day after the onboarding email. A fellow with a 10 am email today gets the
+  // line in that email instead (still one email that day); if theirs was skipped because they posted, this goes.
+  if (inWindow(minutes, AT.onboarding, LATE.onboarding)) {
+    const dayEmail = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && ["queued", "sending", "sent"].includes(l.status));
+    for (const f of s.fellows) {
+      if (!onboarding(s, f).active || ist(new Date(f.onboardingMailAt!)).date >= today || dayEmail(f.id)) continue;
+      add({ key: `onboard:${today}:${f.id}`, kind: "onboard-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot() });
+    }
+  }
   return out;
 }
 
@@ -289,7 +354,7 @@ export const missedPosts = (s: Snapshot, creatorId: number, date: string) => s.p
  * A fellow email as it goes out: today's posts still not up, plus any day the founder asked to be reminded of.
  * Null when there is nothing left to remind them of (they posted in the meantime).
  */
-export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[] } | null {
+export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[]; onboard: boolean } | null {
   const f = s.fellows.find((x) => x.id === creatorId);
   if (!f || f.friend) return null;
   const today = ist(s.now).date;
@@ -307,9 +372,13 @@ export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed",
     lines.push(`Your post for ${missed.map((m) => DOWL[dowOf(m.day)]).filter((v, i, a) => a.indexOf(v) === i).join(" and ")}, ${missed.map((m) => `"${m.post.title}"`).join(" and ")}, isn't up on LinkedIn yet. It's still on your fellowship page.`);
   }
   if (url) lines.push("", url);
-  lines.push("", "Copy it, post it on LinkedIn, then paste the post's link on your page so we know it's up. If you've already posted it, just paste the link.", "", "Team Studojo");
+  lines.push("", "Copy it, post it on LinkedIn, then paste the post's link on your page so we know it's up. If you've already posted it, just paste the link.");
+  // Still onboarding, and the nudges have started: the day's "talk to your page" line rides in this email.
+  const onboard = kind === "fellow-day" && onboarding(s, f).active && ist(new Date(f.onboardingMailAt!)).date < today;
+  if (onboard) lines.push("", `One more thing: you haven't started talking to your fellowship page yet. ${TALK_LINE}`);
+  lines.push("", "Team Studojo");
   const subject = todays.length ? (todays.length === 1 ? "Your post for today" : "Your posts for today") : (missed.length === 1 ? `Your post for ${DOWL[dowOf(missed[0].day)]} isn't up yet` : "Your posts that aren't up yet");
-  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missed.map((m) => m.day))] : [] };
+  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missed.map((m) => m.day))] : [], onboard };
 }
 
 // ---------------------------------------------------------------- the team's emails
@@ -414,27 +483,6 @@ export function composeReplyAck(reportDate: string, names: string[]): Email {
   };
 }
 
-/** When a scheduled job next runs (ISO), or null for the ones that run when something happens. */
-export function nextRun(kind: Kind, now: Date, postingDays: string[]): string | null {
-  const today = ist(now).date;
-  for (let i = 0; i < 9; i++) {
-    const d = addDays(today, i);
-    const at = (minutes: number, ok: boolean) => (ok && istAt(d, minutes) > now ? istAt(d, minutes).toISOString() : null);
-    let t: string | null;
-    switch (kind) {
-      case "daily-report": t = at(AT.report, isPostingDay(addDays(d, -1), postingDays)); break;
-      case "fellow-day": t = at(AT.fellowEmail, isPostingDay(d, postingDays)); break;
-      case "safety-net": t = at(AT.safetyNet, true); break;
-      case "sat-need": t = at(AT.saturday, dowOf(d) === 6); break;
-      case "sun-deadline": case "sun-group": t = at(AT.sunday, dowOf(d) === 0); break;
-      case "wa-list": t = at(AT.whatsapp, isPostingDay(d, postingDays)); break;
-      default: return null;
-    }
-    if (t) return t;
-  }
-  return null;
-}
-
 // ---------------------------------------------------------------- the page (/fellowship-program/reminders)
 export interface ViewLogRow {
   id: number; key: string; kind: string; audience: string; toName: string | null; toEmail: string | null; sentTo: string | null;
@@ -446,66 +494,17 @@ export interface ViewInput {
   settings: { mode: Mode; testTo: string; updatedBy: string | null; updatedAt: string | null; lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null };
   health: { sending: boolean; sender: string; inbox: boolean; team: boolean };
 }
-/** Everything the page shows: the switch, the team's half, the fellows' half and what went out. */
+/**
+ * What the page shows: the switch and what went out, the team's emails and the fellows' apart. Only what went out
+ * (the founder, 1 Dec 2026): everything else reaches the founder and Vanshika by email.
+ */
 export function buildView({ now, s, log, settings: st, health }: ViewInput) {
-  const { date: today } = ist(now);
-  const last = (kind: string) => { const l = log.find((x) => x.kind === kind && x.status !== "queued"); return l ? { at: l.sentAt ?? l.createdAt, status: l.status, note: l.error } : null; };
-  const next = (kind: Kind) => nextRun(kind, now, s.postingDays);
-  const job = (kind: Kind, what: string, when: string, to: string) => ({ kind, what, when, to, last: last(kind), next: next(kind) });
-
-  const fellowLog = (fid: number) => log.filter((l) => l.key === `fellow-day:${today}:${fid}`)[0] ?? null;
-  const postingToday = isPostingDay(today, s.postingDays);
-  const todayRows = postingToday ? dueOn(s, today).map(({ fellow, posts }) => {
-    const l = fellowLog(fellow.id);
-    const up = posts.every((p) => p.status === "posted");
-    return {
-      id: fellow.id, name: fellow.name, email: fellow.email, whatsapp: fellow.whatsapp, titles: posts.map((p) => p.title), posted: up,
-      reminder: l ? { status: l.status, at: l.sentAt ?? l.scheduledFor, note: l.error } : null,
-    };
-  }).sort((a, b) => Number(a.posted) - Number(b.posted) || a.name.localeCompare(b.name)) : [];
-
   return {
-    now: now.toISOString(), today, mode: st.mode, testTo: st.testTo, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
+    now: now.toISOString(), today: ist(now).date, mode: st.mode, testTo: st.testTo, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
     health: { lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError, ...health },
-    people: { pranav: s.team.pranav, vanshika: s.team.vanshika },
-    counts: {
-      active: s.fellows.filter((f) => !f.friend).length, friends: s.fellows.filter((f) => f.friend).map((f) => f.name),
-      noEmail: s.fellows.filter((f) => !f.friend && !f.email).map((f) => f.name),
-    },
-    team: {
-      jobs: [
-        job("approval", "A fellow sends their own version of a post for approval", "As soon as it happens", "You and Vanshika"),
-        job("approval-12h", "Nobody has approved it or kept the original 12 hours later", "12 hours after Vanshika's email", "You"),
-        job("daily-report", "Who had a post due yesterday and who posted. Reply \"send reminder\" to remind the ones who didn't", "9 am, Tuesday to Saturday", "You"),
-        job("safety-net", "Posts due in the next 2 days that aren't approved yet", "10 am every day, only when there are any", "Vanshika"),
-        job("sat-need", "The fellows who still need posts for next week, with counts", "Saturday 10 am", "Vanshika"),
-        job("sun-deadline", "Deadline for next week's posts, and anyone still missing", "Sunday 6 pm", "Vanshika"),
-        job("sun-group", "The message to paste in the fellows' WhatsApp group", "Sunday 6 pm", "You and Vanshika"),
-        job("wa-list", "Who still hasn't posted, with the WhatsApp message to send them", "9 pm on posting days, only when there are any", "You and Vanshika"),
-      ],
-      versions: pendingVersions(s).map(({ post, fellow }) => {
-        const k = versionKey(post);
-        const v = log.find((l) => l.key === `${k}:${s.team.vanshika.key}`);
-        return {
-          fellow: fellow.name, title: post.title, due: post.due, since: post.rewriteAt, emailedAt: v?.sentAt ?? null,
-          escalateAt: v?.sentAt ? new Date(Date.parse(v.sentAt) + ESCALATE_HOURS * 3600000).toISOString() : null,
-          escalated: log.some((l) => l.key === `approval-12h:${post.id}:${Date.parse(post.rewriteAt!)}` && l.status === "sent"),
-        };
-      }),
-      nextWeek: { monday: nextMonday(today), needs: weekNeeds(s, nextMonday(today)).map((n) => ({ name: n.fellow.name, friend: n.fellow.friend, written: n.written, expected: n.expected, missing: n.missing })) },
-    },
-    fellows: {
-      jobs: [
-        job("fellow-day", "One email that today's post isn't up yet, only to fellows who haven't posted", "10 am on posting days, one at a time, 4 to 6 minutes apart", "Fellows who haven't posted"),
-        job("fellow-missed", "A reminder about yesterday's post, after your reply to the 9 am report", "When you reply \"send reminder\" (folded into the 10 am email when it hasn't gone yet)", "Fellows who missed it"),
-        job("sun-group", "This week's posts are ready, and they can schedule them on LinkedIn", "Sunday 6 pm, pasted by you or Vanshika", "The fellows' WhatsApp group"),
-        job("wa-list", "The same reminder on WhatsApp", "9 pm on posting days, sent by you or Vanshika", "Fellows who still haven't posted"),
-      ],
-      postingToday, today: todayRows,
-      groupMessage: GROUP_MESSAGE, whatsappMessage: WHATSAPP_MESSAGE,
-    },
-    log: log.filter((l) => !(l.kind === "reminder-request" && l.status === "ignored")).slice(0, 80),
-    replies: log.filter((l) => l.kind === "reminder-request").slice(0, 10),
+    counts: { active: s.fellows.filter((f) => !f.friend).length },
+    // A reply that wasn't a request to send reminders isn't something that went out.
+    log: log.filter((l) => !(l.kind === "reminder-request" && l.status === "ignored")),
   };
 }
 
