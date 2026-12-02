@@ -131,6 +131,9 @@ export interface PostRow {
   postUrl: string | null; rewriteBody: string | null; rewriteAt: string | null;
 }
 export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string }
+/** An email that went: sent, or written down in Preview as if sent. */
+export const WENT = (status: string) => status === "sent" || status === "preview";
+const FELLOW_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge"];
 export interface LogRow {
   key: string; kind: Kind; status: string; creatorId: number | null;
   scheduledFor: string | null; sentAt: string | null; createdAt: string; meta: Record<string, unknown> | null;
@@ -198,7 +201,7 @@ const repliesOf = (s: Snapshot, f: FellowRow) => s.log.filter((l) => l.kind === 
  * onboarding email, until their first story or their first reply.
  */
 export function onboarding(s: Snapshot, f: FellowRow): { active: boolean; day: number; why: string } {
-  const nudges = s.log.filter((l) => l.kind === "onboard-nudge" && l.creatorId === f.id && (l.status === "sent" || l.status === "merged") && f.onboardingMailAt && l.createdAt >= f.onboardingMailAt).length;
+  const nudges = s.log.filter((l) => l.kind === "onboard-nudge" && l.creatorId === f.id && (WENT(l.status) || l.status === "merged") && f.onboardingMailAt && l.createdAt >= f.onboardingMailAt).length;
   const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !f.onboardingMailAt ? "no onboarding email yet" : f.talkedAt ? "talking to their page" : repliesOf(s, f).length ? "replied" : "";
   return { active: !why, day: nudges + 1, why: why || "waiting for them to start" };
 }
@@ -253,7 +256,7 @@ export const writtenAhead = (s: Snapshot, f: FellowRow) => {
  */
 export function refill(s: Snapshot, f: FellowRow): { active: boolean; day: number; why: string } {
   const last = f.lastStoryAt;
-  const nudges = s.log.filter((l) => l.kind === "refill-nudge" && l.creatorId === f.id && (l.status === "sent" || l.status === "merged") && last && l.createdAt > last).length;
+  const nudges = s.log.filter((l) => l.kind === "refill-nudge" && l.creatorId === f.id && (WENT(l.status) || l.status === "merged") && last && l.createdAt > last).length;
   const replied = last && s.log.some((l) => l.kind === "onboard-reply" && l.creatorId === f.id && l.createdAt > last);
   const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !last ? "hasn't talked to their page yet"
     : s.now.getTime() - Date.parse(last) < STALE_DAYS * 86400000 ? "told their page a story in the last week"
@@ -313,7 +316,7 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   for (const { post, fellow } of pendingVersions(s)) {
     const k = versionKey(post);
     for (const who of [PRANAV, VANSHIKA]) add({ key: `${k}:${who.key}`, kind: "approval", audience: "team", to: who, creatorId: fellow.id, postId: post.id, email: composeApproval(fellow, post) });
-    const first = s.log.find((l) => l.key === `${k}:${VANSHIKA.key}` && l.status === "sent" && l.sentAt);
+    const first = s.log.find((l) => l.key === `${k}:${VANSHIKA.key}` && WENT(l.status) && l.sentAt);
     if (first && s.now.getTime() - Date.parse(first.sentAt!) >= ESCALATE_HOURS * 3600000) {
       add({ key: `approval-12h:${post.id}:${Date.parse(post.rewriteAt!)}`, kind: "approval-12h", audience: "team", to: PRANAV, creatorId: fellow.id, postId: post.id, email: composeEscalation(fellow, post, first.sentAt!) });
     }
@@ -347,7 +350,7 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   }
 
   // Fellow emails, spaced after the last one queued or sent.
-  const fellowRows = s.log.filter((l) => (l.kind === "fellow-day" || l.kind === "fellow-missed") && (l.status === "queued" || l.status === "sending" || l.status === "sent"));
+  const fellowRows = s.log.filter((l) => FELLOW_KINDS.includes(l.kind) && (l.status === "queued" || l.status === "sending" || WENT(l.status)));
   let last = Math.max(0, ...fellowRows.map((l) => Date.parse(l.scheduledFor ?? l.sentAt ?? l.createdAt)), ...fellowRows.map((l) => (l.sentAt ? Date.parse(l.sentAt) : 0)));
   const nextSlot = () => {
     const gap = (GAP.min + rand() * (GAP.max - GAP.min)) * 60000;
@@ -374,14 +377,14 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   // Onboarding: one email a day from the day after the onboarding email. A fellow with a 10 am email today gets the
   // line in that email instead (still one email that day); if theirs was skipped because they posted, this goes.
   if (inWindow(minutes, AT.onboarding, LATE.onboarding)) {
-    const dayEmail = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && ["queued", "sending", "sent"].includes(l.status));
+    const dayEmail = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && (["queued", "sending"].includes(l.status) || WENT(l.status)));
     for (const f of s.fellows) {
-      if (!onboarding(s, f).active || ist(new Date(f.onboardingMailAt!)).date >= today || dayEmail(f.id)) continue;
+      if (have.has(`onboard:${today}:${f.id}`) || !onboarding(s, f).active || ist(new Date(f.onboardingMailAt!)).date >= today || dayEmail(f.id)) continue;
       add({ key: `onboard:${today}:${f.id}`, kind: "onboard-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot() });
     }
     // Out of stories: the same slot and the same rules, its own wording.
     for (const f of s.fellows) {
-      if (!refill(s, f).active || dayEmail(f.id)) continue;
+      if (have.has(`refill:${today}:${f.id}`) || !refill(s, f).active || dayEmail(f.id)) continue;
       add({ key: `refill:${today}:${f.id}`, kind: "refill-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot() });
     }
   }

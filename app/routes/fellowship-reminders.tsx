@@ -54,7 +54,7 @@ const KIND: Record<string, string> = {
   "onboard-nudge": "Talk to your page", "refill-nudge": "New stories needed", "onboard-reply": "Their reply", "onboard-alert": "A fellow replied",
 };
 const STATUS: Record<string, { label: string; cls: string }> = {
-  sent: { label: "Sent", cls: "pill-active" }, queued: { label: "Waiting its turn", cls: "pill-new" }, sending: { label: "Sending", cls: "pill-new" },
+  sent: { label: "Sent", cls: "pill-active" }, preview: { label: "Would have gone", cls: "pill-new" }, queued: { label: "Waiting its turn", cls: "pill-new" }, sending: { label: "Sending", cls: "pill-new" },
   failed: { label: "Failed", cls: "pill-risk" }, skipped: { label: "Not needed", cls: "pill-paused" }, merged: { label: "In the 10 am email", cls: "pill-paused" },
   received: { label: "Received", cls: "pill-active" }, ignored: { label: "Not a request", cls: "pill-paused" },
 };
@@ -135,7 +135,7 @@ function Switch({ V, setV }: { V: View; setV: (v: View) => void }) {
   const tickOld = !H.lastTickAt || Date.parse(V.now) - Date.parse(H.lastTickAt) > 10 * 60000;
   const words: Record<Mode, string> = {
     off: "Nothing is sent.",
-    test: `Every email goes only to ${V.testTo}, with who it was for in the subject. Nobody else gets anything.`,
+    test: "Preview: nothing is sent to anyone. Every email the system would send shows below as \"Would have gone\", at the time it would have gone.",
     live: `Emails go to you, Vanshika and fellows, from ${H.sender}.`,
   };
   return (
@@ -148,7 +148,7 @@ function Switch({ V, setV }: { V: View; setV: (v: View) => void }) {
         <div className="fr-seg" role="radiogroup" aria-label="Sending">
           {(["off", "test", "live"] as Mode[]).map((m) => (
             <button key={m} type="button" role="radio" aria-checked={V.mode === m} disabled={busy} className={V.mode === m ? `on fr-seg-${m}` : undefined} onClick={() => pick(m)}>
-              {m === "off" ? "Off" : m === "test" ? "Test" : "Live"}
+              {m === "off" ? "Off" : m === "test" ? "Preview" : "Live"}
             </button>
           ))}
         </div>
@@ -181,12 +181,13 @@ function Sent({ V, side }: { V: View; side: "team" | "fellows" }) {
   const [open, setOpen] = useState<number | null>(null);
   const rows = V.log.filter((l) => (side === "fellows" ? l.audience === "fellows" : l.audience !== "fellows"));
   const sent = rows.filter((l) => l.status === "sent").length;
+  const previewed = rows.filter((l) => l.status === "preview").length;
   return (
     <section className={`card fr-half fr-${side === "team" ? "team" : "fellows"}`} aria-labelledby={`fr-${side}-title`}>
       <header className="fr-half-head">
         <span className={`fr-tag fr-tag-${side}`}>{side === "team" ? "Team" : "Fellows"}</span>
         <h2 className="card-title" id={`fr-${side}-title`}>{side === "team" ? "What went to you & Vanshika" : "What went to fellows"}</h2>
-        <p className="card-sub">{rows.length ? `${sent} sent. Newest first; click one to read it.` : "Nothing has gone out yet."}</p>
+        <p className="card-sub">{rows.length ? `${sent} sent${previewed ? `, ${previewed} would have gone` : ""}. Newest first; click one to read it.` : "Nothing has gone out yet."}</p>
       </header>
       {rows.length ? (
         <ol className="fr-sent">
@@ -197,6 +198,7 @@ function Sent({ V, side }: { V: View; side: "team" | "fellows" }) {
                   <b>{side === "fellows" ? l.toName : (KIND[l.kind] ?? l.kind)}</b>
                   <small>{side === "fellows" ? (KIND[l.kind] ?? l.kind) : `To ${l.toName}`}{l.subject ? ` · ${l.subject}` : ""}</small>
                   {l.mode === "test" && l.sentTo ? <small>Test: went to {l.sentTo}</small> : null}
+                  {l.status === "preview" ? <small>Preview: not sent to anyone</small> : null}
                   {l.error && l.status !== "sent" ? <small>{l.error}</small> : null}
                 </span>
                 <span className="fr-sent-side">

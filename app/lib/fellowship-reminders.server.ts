@@ -190,13 +190,16 @@ export async function sendAcs(to: { name: string; email: string }, email: R.Emai
 }
 
 /** Test sends to the test address, with whom it was for in the subject; Live sends to the person. */
-async function deliver(st: Settings, to: R.Person, email: R.Email, replyTo: string) {
-  if (st.mode === "test") {
-    const r = await sendAcs({ name: "Test", email: st.testTo }, { subject: `[Test, for ${to.name} <${to.email}>] ${email.subject}`, text: email.text }, replyTo);
-    return { ...r, sentTo: st.testTo };
-  }
-  return { ...(await sendAcs(to, email, replyTo)), sentTo: to.email };
+/**
+ * Live sends. Preview (the switch's middle setting, mode "test") sends nothing at all, not even to the founder (2 Dec
+ * 2026: "don't spam my mail"): the email is only written down, and the page shows it as "Would have gone".
+ */
+async function deliver(st: Settings, to: R.Person, email: R.Email, replyTo: string): Promise<{ ok: boolean; preview?: boolean; error?: string; sentTo: string | null }> {
+  if (st.mode === "test") return { ok: true, preview: true, sentTo: null };
+  const r = await sendAcs(to, email, replyTo);
+  return r.ok ? { ok: true, sentTo: to.email } : { ok: false, error: r.error, sentTo: to.email };
 }
+const statusOf = (r: { ok: boolean; preview?: boolean }) => (r.preview ? "preview" : r.ok ? "sent" : "failed");
 const replyToFor = (kind: R.Kind) => (kind === "daily-report" || kind === "reply-ack" ? R.REPORT_REPLY_TO : R.FELLOW_REPLY_TO);
 /** A fellow still onboarding replies into the inbox the server reads, so their reply stops the nudges and reaches the founder. */
 const fellowReplyTo = (onboarding: boolean) => (onboarding ? R.REPORT_REPLY_TO : R.FELLOW_REPLY_TO);
@@ -363,8 +366,8 @@ async function sendTeam(st: Settings, p: R.Planned) {
   `);
   if (!claimed.length || p.skip || !p.email) return claimed.length ? "skipped" : null;
   const r = await deliver(st, p.to, p.email, p.replyTo ?? replyToFor(p.kind));
-  await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${r.ok ? "sent" : "failed"}, sent_to = ${r.sentTo}, sent_at = ${r.ok ? new Date() : null}, attempts = 1, error = ${r.ok ? null : r.error} WHERE id = ${Number(claimed[0].id)}`);
-  return r.ok ? "sent" : "failed";
+  await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${statusOf(r)}, sent_to = ${r.sentTo}, sent_at = ${r.ok ? new Date() : null}, attempts = 1, error = ${r.ok ? null : r.error ?? null} WHERE id = ${Number(claimed[0].id)}`);
+  return statusOf(r);
 }
 
 /** The next fellow email whose time has come, if the last one went out at least 4 minutes ago. */
@@ -374,7 +377,7 @@ async function sendNextFellow(st: Settings, now: Date) {
   await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'Its day passed before it went out'
     WHERE audience = 'fellows' AND status = 'queued' AND scheduled_for < ${R.istAt(today, 0)}`);
   if (minutes >= 20 * 60) return "evening";
-  const last = (await rows(sql`SELECT max(sent_at) AS t FROM fellowship_reminder_log WHERE audience = 'fellows' AND status IN ('sent', 'sending')`))[0]?.t;
+  const last = (await rows(sql`SELECT max(sent_at) AS t FROM fellowship_reminder_log WHERE audience = 'fellows' AND status IN ('sent', 'sending', 'preview')`))[0]?.t;
   if (last && now.getTime() - new Date(last as string).getTime() < R.GAP.min * 60000) return "spacing";
   const next = (await rows(sql`
     UPDATE fellowship_reminder_log SET status = 'sending', attempts = attempts + 1, sent_at = ${now}
@@ -399,7 +402,7 @@ async function sendNextFellow(st: Settings, now: Date) {
   const to: R.Person = { key: `fellow-${next.creator_id}`, name: String(next.to_name), email: String(next.to_email) };
   const r = await deliver(st, to, c.email, fellowReplyTo(c.onboard || c.refill));
   if (r.ok) {
-    await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'sent', sent_to = ${r.sentTo}, sent_at = ${new Date()}, subject = ${c.email.subject}, body = ${c.email.text}, error = NULL WHERE id = ${id}`);
+    await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${statusOf(r)}, sent_to = ${r.sentTo}, sent_at = ${new Date()}, subject = ${c.email.subject}, body = ${c.email.text}, error = NULL WHERE id = ${id}`);
     if (kind === "fellow-day" && (c.onboard || c.refill)) {
       const k = c.onboard ? "onboard" : "refill";
       await db.execute(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, status, mode, error, sent_at)
@@ -411,10 +414,10 @@ async function sendNextFellow(st: Settings, now: Date) {
         VALUES (${keyFor(st.mode, `fellow-missed:${day}:${next.creator_id}`)}, 'fellow-missed', 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"Folded into today's 10 am email"}, ${JSON.stringify({ reportDate: day })}::jsonb, ${new Date()})
         ON CONFLICT (key) DO NOTHING`);
     }
-    return "sent";
+    return statusOf(r);
   }
   const retry = Number(next.attempts) < 3;
-  await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${retry ? "queued" : "failed"}, sent_at = NULL, error = ${r.error},
+  await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${retry ? "queued" : "failed"}, sent_at = NULL, error = ${r.error ?? null},
     scheduled_for = ${retry ? new Date(now.getTime() + 5 * 60000) : null} WHERE id = ${id}`);
   return "failed";
 }

@@ -289,7 +289,21 @@ test("out of stories: a fellow who stopped talking gets the second sequence, its
   assert.match(c.email.text, /One more thing: we're running out of stories for your next posts\./);
 });
 
-test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test address, Off sends nothing, one tick at a time", () => {
+test("Preview: an email written down as \"would have gone\" counts as gone, so timing and day counts match Live", () => {
+  assert.equal(R.WENT("preview"), true);
+  assert.equal(R.WENT("sent"), true);
+  assert.equal(R.WENT("skipped"), false);
+  const f = fellow(7, "Rochana S", { onboardingMailAt: at("2026-11-30", "15:00").toISOString(), talkedAt: null });
+  const prev = { key: "onboard:2026-12-01:7", kind: "onboard-nudge", status: "preview", creatorId: 7, scheduledFor: null, sentAt: at("2026-12-01", "11:00").toISOString(), createdAt: at("2026-12-01", "11:00").toISOString(), meta: null };
+  assert.match(R.composeOnboard(snap(at("2026-12-02", "11:00"), { fellows: [f], log: [prev] }), 7).text, /Just a reminder/);
+  // A fellow email queues after the last one, onboarding emails included.
+  const g = fellow(8, "Kartik", { onboardingMailAt: at("2026-11-30", "15:00").toISOString(), talkedAt: null });
+  const q = R.plan(snap(at("2026-12-02", "11:00"), { fellows: [f, g], log: [{ ...prev, key: "onboard:2026-12-02:7", sentAt: at("2026-12-02", "11:00").toISOString() }] }), () => 0.5).filter((x) => x.kind === "onboard-nudge");
+  assert.equal(q.length, 1);
+  assert.equal(q[0].scheduledFor.toISOString(), at("2026-12-02", "11:05").toISOString());
+});
+
+test("wiring: Azure sends (never studojo@gmail.com), Preview sends nothing, Off sends nothing, one tick at a time", () => {
   const src = readFileSync(new URL("../app/lib/fellowship-reminders.server.ts", import.meta.url), "utf8");
   assert.doesNotMatch(src, /gmail-direct|sendDirectGmail|teamSend/, "reminders never go through studojo@gmail.com");
   assert.doesNotMatch(src, /new URL\("emails:send/, '"emails:" in a relative URL reads as a scheme');
@@ -297,7 +311,7 @@ test("wiring: Azure sends (never studojo@gmail.com), Test goes to the test addre
     assert.doesNotMatch(readFileSync(new URL(f, import.meta.url), "utf8"), new RegExp(["pranav", "shastry|anam", "vanshika"].join("")), `${f}: personal addresses stay out of this public repository`);
   }
   assert.match(src, /emails:send\?api-version=/);
-  assert.match(src, /if \(st\.mode === "test"\)[\s\S]{0,200}st\.testTo/, "Test sends to the test address");
+  assert.match(src, /if \(st\.mode === "test"\) return \{ ok: true, preview: true, sentTo: null \};\n  const r = await sendAcs/, "Preview sends nothing, not even to the founder");
   assert.match(src, /if \(st\.mode === "off"\) return/, "Off returns before anything is planned or sent");
   assert.match(src, /pg_try_advisory_lock/);
   assert.match(src, /const keyFor = \(mode: R\.Mode, key: string\) => \(mode === "test" \? TEST_PREFIX \+ key : key\)/, "Test sends are written down apart from Live ones");
