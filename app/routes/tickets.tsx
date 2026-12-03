@@ -34,6 +34,9 @@ interface TicketRow {
   /** Their own number for it (what Stu and Help show) and its name. */
   user_number: number;
   name: string;
+  /** TICKET-SHOTS (3 Dec 2026): screenshots on it, and "3rd ticket from this person, 2 about billing" when repeated. */
+  shot_count?: number;
+  repeated?: string | null;
 }
 
 interface Stats {
@@ -348,11 +351,20 @@ export default function TicketsList() {
                           <div className="font-semibold text-neutral-900">
                             {CATEGORY_LABELS[t.category] || t.category}
                           </div>
-                          <div className="mt-0.5">
+                          <div className="mt-0.5 flex flex-wrap gap-1">
                             <span className="inline-flex items-center rounded-md border border-violet-300 bg-violet-50 px-1.5 py-0.5 text-[11px] font-bold text-violet-800">
                               {SOURCE_LABELS[t.source] || t.source.replace("_", " ")}
                             </span>
+                            {t.repeated && (
+                              <span
+                                title={t.repeated}
+                                className="inline-flex items-center rounded-md border border-amber-400 bg-amber-100 px-1.5 py-0.5 text-[11px] font-bold text-amber-900"
+                              >
+                                Repeated
+                              </span>
+                            )}
                           </div>
+                          {t.repeated && <div className="mt-1 text-[11px] text-amber-900">{t.repeated}</div>}
                         </Link>
                       </td>
                       <td className="px-4 py-3 align-top">
@@ -379,6 +391,7 @@ export default function TicketsList() {
                         </Link>
                         <div className="text-xs text-neutral-400 mt-0.5">
                           {t.message_count} message{t.message_count === 1 ? "" : "s"}
+                          {t.shot_count ? ` · ${t.shot_count} screenshot${t.shot_count === 1 ? "" : "s"}` : ""}
                         </div>
                       </td>
                       <td className="px-4 py-3 align-top">

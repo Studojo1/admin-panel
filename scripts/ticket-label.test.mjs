@@ -59,7 +59,7 @@ test("the list and the detail number tickets as Stu does and stay admin only", (
   assert.match(numbered, /ILIKE \$\{like\} ESCAPE/);
   assert.match(list, /requireAdmin\(request\)/);
   const one = read("routes/api.tickets.$id.tsx");
-  assert.match(one, /FROM numbered WHERE id = \$\{id\}/);
+  assert.match(one, /FROM numbered t WHERE t\.id = \$\{id\}/);
   assert.match(one, /requireAdmin\(request\)/);
   const page = read("routes/tickets.tsx");
   assert.match(page, /ticket \{t\.user_number\}/);

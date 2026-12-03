@@ -10,6 +10,9 @@ import db from "~/lib/db.server";
 import { parseTicketSearch, ticketName } from "~/lib/ticket-label";
 import { numberedTickets, searchWhere } from "~/lib/ticket-number.server";
 import { sql } from "drizzle-orm";
+import { repeatedText } from "~/lib/ticket-shots";
+import { shotCounts } from "~/lib/ticket-shots.server";
+import { repeatSql } from "~/lib/ticket-repeat.server";
 
 // Tables are created on the studojo side (api.tickets.tsx in the
 // studojo frontend) the first time a user raises a ticket. The admin
@@ -62,7 +65,8 @@ export async function loader({ request }: Route.LoaderArgs) {
            ORDER BY m.created_at ASC, m.id ASC LIMIT 1),
           ''
         ) AS first_message,
-        (SELECT COUNT(*)::int FROM ticket_messages m WHERE m.ticket_id = t.id) AS message_count
+        (SELECT COUNT(*)::int FROM ticket_messages m WHERE m.ticket_id = t.id) AS message_count,
+        ${repeatSql}
       FROM numbered t
       WHERE ${where}
       ORDER BY
@@ -84,9 +88,15 @@ export async function loader({ request }: Route.LoaderArgs) {
     `),
   ]);
 
-  const tickets = (list.rows as Record<string, any>[]).map((r) => ({
+  const rows = list.rows as Record<string, any>[];
+  // TICKET-SHOTS (3 Dec 2026): how many screenshots each has, and the Repeated words when the same person (user id or
+  // email) has earlier tickets.
+  const shots = await shotCounts(rows.map((r) => Number(r.id)));
+  const tickets = rows.map((r) => ({
     ...r,
     name: ticketName({ summary: r.context?.summary, firstMessage: r.first_message, category: r.category }),
+    shot_count: shots[Number(r.id)] ?? 0,
+    repeated: repeatedText({ earlier: Number(r.earlier_count) || 0, earlierSameCategory: Number(r.earlier_same_category) || 0, category: r.category }),
   }));
   return Response.json({
     tickets,
