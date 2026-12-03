@@ -4,6 +4,8 @@ import { Link } from "react-router";
 import { AdminHeader } from "~/components";
 import { useAdminGuard } from "~/lib/auth-guard";
 import { getToken } from "~/lib/api";
+import { ShotGrid } from "~/components/ticket-shots";
+import type { ShotView } from "~/lib/ticket-shots";
 import type { Route } from "./+types/tickets.$id";
 
 export function meta({ params }: Route.MetaArgs) {
@@ -44,6 +46,11 @@ interface TicketDetail {
   updated_at: string;
   closed_at: string | null;
   messages: TicketMessage[];
+  /** TICKET-SHOTS: their screenshots (private, served by /api/tickets/:id/shots/:shotId). */
+  shots?: ShotView[];
+  /** TICKET-SHOTS: "3rd ticket from this person, 2 about billing" when they have earlier tickets, with links to them. */
+  repeated?: string | null;
+  earlier_tickets?: { id: number; category: string; status: string; source: string; created_at: string; name: string }[];
 }
 
 const STATUS_BADGE: Record<string, string> = {
@@ -313,6 +320,29 @@ export default function TicketDetailPage({ params }: Route.ComponentProps) {
                 <p className="mt-1 text-sm text-neutral-900">
                   Their <span className="font-semibold">ticket {detail.user_number}: {detail.name}</span>
                 </p>
+                {detail.repeated && (
+                  <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-neutral-800">
+                    <span className="mr-2 inline-flex items-center rounded-md border border-amber-400 bg-amber-200 px-1.5 py-0.5 text-[11px] font-bold text-amber-900">
+                      Repeated
+                    </span>
+                    {detail.repeated}
+                    {detail.earlier_tickets && detail.earlier_tickets.length > 0 && (
+                      <ul className="mt-1.5 space-y-0.5">
+                        {detail.earlier_tickets.map((e) => (
+                          <li key={e.id}>
+                            <Link to={`/tickets/${e.id}`} className="font-semibold text-violet-700 hover:underline">
+                              #{e.id} {e.name}
+                            </Link>
+                            <span className="text-neutral-500">
+                              {" "}
+                              · {CATEGORY_LABELS[e.category] || e.category} · {e.status.replace("_", " ")} · {fmt(e.created_at)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
                 {detail.source === "contact_form" && (
                   <div className="mt-3 rounded-lg bg-neutral-50 px-3 py-2 text-xs text-neutral-700">
                     <div>
@@ -344,6 +374,14 @@ export default function TicketDetailPage({ params }: Route.ComponentProps) {
                         </div>
                       ),
                     )}
+                  </div>
+                )}
+                {(detail.shots ?? []).filter((x) => x.message_id === null).length > 0 && (
+                  <div className="mt-3">
+                    <div className="text-xs font-bold uppercase tracking-wider text-neutral-500 mb-1.5">
+                      Screenshots sent with this ticket ({(detail.shots ?? []).filter((x) => x.message_id === null).length})
+                    </div>
+                    <ShotGrid shots={(detail.shots ?? []).filter((x) => x.message_id === null)} />
                   </div>
                 )}
                 {detail.attachments && detail.attachments.length > 0 && (
@@ -438,6 +476,11 @@ export default function TicketDetailPage({ params }: Route.ComponentProps) {
                       · {fmt(m.created_at)}
                     </div>
                     <p className="text-sm whitespace-pre-wrap">{m.body}</p>
+                    {(detail.shots ?? []).some((x) => x.message_id === m.id) && (
+                      <div className="mt-2 w-[min(100%,420px)]">
+                        <ShotGrid shots={(detail.shots ?? []).filter((x) => x.message_id === m.id)} />
+                      </div>
+                    )}
                   </div>
                 </div>
               );
