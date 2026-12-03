@@ -8,6 +8,8 @@
 // until the customer is told.
 import { sql, type SQL } from "drizzle-orm";
 import db from "~/lib/db.server";
+import { fmtPayment, toInrPaise } from "~/lib/fx";
+import { inrRates } from "~/lib/fx.server";
 import { internalReason, stuData, testUsers } from "~/lib/stu/data.server";
 import { activity } from "~/lib/stu/model";
 import {
@@ -291,7 +293,8 @@ export async function customerDetail(id: string): Promise<WireDetail | null> {
       SELECT source, (extract(epoch FROM ends_at) * 1000)::float8 AS ends FROM career_agent.career_plan_grants
        WHERE user_id = ${id} AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 10`);
     const orders = await q(sql`
-      SELECT coalesce(item, '') AS item, coalesce(amount_paise, 0) AS paise, (extract(epoch FROM coalesce(paid_at, created_at)) * 1000)::float8 AS at
+      SELECT coalesce(item, '') AS item, coalesce(amount_paise, 0) AS paise, coalesce(currency, 'INR') AS currency,
+             (extract(epoch FROM coalesce(paid_at, created_at)) * 1000)::float8 AS at
         FROM career_agent.career_credit_orders WHERE user_id = ${id} AND status = 'paid' AND NOT coalesce(test, false) ORDER BY created_at DESC LIMIT 10`);
     const counts = await q(sql`SELECT state, count(*) AS n FROM career_agent.career_matches WHERE user_id = ${id} GROUP BY 1`);
     const top = await q(sql`
@@ -316,6 +319,8 @@ export async function customerDetail(id: string): Promise<WireDetail | null> {
     return { p, cand, calls, plan, grants, orders, counts, top, outreach, said };
   });
 
+  // FX-INR (3 Dec 2026): an order paid in another currency shows as paid with the rupees beside it; rupees count in INR.
+  const fx = await inrRates();
   const pref = detail.p.preferences ?? {};
   const prof = detail.p.profile ?? {};
   const cand = detail.cand ?? {};
@@ -381,7 +386,9 @@ export async function customerDetail(id: string): Promise<WireDetail | null> {
     plan: {
       plan: str(detail.plan, 40),
       grants: detail.grants.map((g: any) => ({ source: g.source ?? "", ends: numOrNull(g.ends) })),
-      orders: detail.orders.map((o: any) => ({ item: o.item, rupees: Math.round(num(o.paise) / 100), at: num(o.at) })),
+      orders: detail.orders.map((o: any) => ({
+        item: o.item, rupees: Math.round(toInrPaise(num(o.paise), o.currency, fx) / 100), paid: fmtPayment(num(o.paise), o.currency, fx), at: num(o.at),
+      })),
     },
     matches: {
       counts,

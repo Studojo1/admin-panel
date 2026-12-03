@@ -5,9 +5,11 @@
 // the IST window and ROW_CAP + 1 rows (one over the cap says "capped").
 import { sql, type SQL } from "drizzle-orm";
 import db from "~/lib/db.server";
+import { fmtPayment } from "~/lib/fx";
+import { inrRates } from "~/lib/fx.server";
 import { internalReason, stuData, testUsers } from "./data.server";
 import {
-  type AuditReport, type AuditRow, ROW_CAP, auditWindow, autopayWords, buildWords, callEndWords, callFailedWords, fmtSecs, inr,
+  type AuditReport, type AuditRow, ROW_CAP, auditWindow, autopayWords, buildWords, callEndWords, callFailedWords, fmtSecs,
   mailWords, maskNumber, orderWords, runWords, ticketWords, toolWords, waWords,
 } from "./auditor";
 import { todayIst } from "./model";
@@ -290,16 +292,21 @@ async function load(start: string, end: string, internal: boolean): Promise<Audi
        WHERE ${inWindow("o.created_at")}
          AND (o.status IN ('failed', 'mismatch') OR (o.status = 'created' AND o.created_at < now() - interval '30 minutes'))
        ORDER BY o.created_at DESC LIMIT ${LIMIT}`);
+    // FX-INR (3 Dec 2026): an order in another currency shows as paid with the rupees beside it, "$28.99 (≈ ₹2,696)".
+    const fx = await inrRates();
     for (const r of rows.slice(0, ROW_CAP)) {
-      const usd = r.currency && String(r.currency).toUpperCase() !== "INR";
-      const o = { status: String(r.status), item: r.item ?? null, amount_paise: usd ? null : r.amount_paise == null ? null : Number(r.amount_paise), failed_reason: r.failed_reason ?? null };
+      const amount = r.amount_paise == null ? null : fmtPayment(Number(r.amount_paise), r.currency, fx);
+      const o = {
+        status: String(r.status), item: r.item ?? null, amount_paise: r.amount_paise == null ? null : Number(r.amount_paise),
+        failed_reason: r.failed_reason ?? null, amount_text: amount,
+      };
       const abandoned = o.status === "created";
       drafts.push({
         id: `order:${r.id}`, group: "pay", kind: abandoned ? "order_abandoned" : "order_failed", code: abandoned ? "never paid" : `${o.status}${o.failed_reason ? `: ${o.failed_reason}` : ""}`.slice(0, 60),
         at: Number(r.at), user: r.user_id ?? null, reason: orderWords(o), level: abandoned ? "warn" : "fail", testRow: Boolean(r.test),
         detail: [
           ["Order", `${r.id} (${r.provider})`],
-          ["Amount", usd ? `${(Number(r.amount_paise) / 100).toFixed(2)} ${r.currency}` : inr(Number(r.amount_paise))],
+          ["Amount", amount ?? "not saved"],
           ["Status", String(r.status)],
           ...(abandoned ? [["Paid another order later", r.paid_later ? `yes (order ${r.paid_later})` : "no"] as [string, string]] : []),
         ],
@@ -310,17 +317,18 @@ async function load(start: string, end: string, internal: boolean): Promise<Audi
 
   await source("Autopay", ["career_subscriptions"], async () => {
     const rows = await read(sql`
-      SELECT id::text AS id, user_id, status, period, amount_paise, test, razorpay_subscription_id AS rzp,
+      SELECT id::text AS id, user_id, status, period, amount_paise, ${sql.raw(hasCol("career_subscriptions", "currency") ? "currency" : "NULL::text")} AS currency, test, razorpay_subscription_id AS rzp,
              CASE WHEN status = 'created' THEN ${ms("created_at")} ELSE ${ms("updated_at")} END AS at
         FROM ${T("career_subscriptions")}
        WHERE (status IN ('pending', 'halted') AND ${inWindow("updated_at")})
           OR (status = 'created' AND ${inWindow("created_at")} AND created_at < now() - interval '30 minutes')
        ORDER BY at DESC LIMIT ${LIMIT}`);
+    const fx = await inrRates();
     for (const r of rows.slice(0, ROW_CAP)) {
       drafts.push({
         id: `autopay:${r.id}`, group: "pay", kind: "autopay", code: `autopay ${r.status}`, at: Number(r.at), user: r.user_id ?? null,
         reason: autopayWords(String(r.status), r.period ?? null), level: r.status === "created" ? "warn" : "fail", testRow: Boolean(r.test),
-        detail: [["Subscription", `${r.id} (${r.rzp || "no Razorpay id"})`], ["Plan", `${r.period || "?"}, ${inr(Number(r.amount_paise))}`], ["Status", String(r.status)]],
+        detail: [["Subscription", `${r.id} (${r.rzp || "no Razorpay id"})`], ["Plan", `${r.period || "?"}, ${fmtPayment(Number(r.amount_paise), r.currency, fx)}`], ["Status", String(r.status)]],
       });
     }
     return rows.length;

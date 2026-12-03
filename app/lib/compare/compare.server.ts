@@ -138,6 +138,6 @@ export async function compareReport(qy: CompareQuery): Promise<CompareEnvelope> 
     report: r, people: refs.people,
     visitors: { old: oph != null, posthogNew: nph != null, error: phError },
     excluded: od.excluded, accounts: od.accounts, kept: od.people.length, money: od.money, other: od.other,
-    activeFromPosthog: oph != null, newMissing: extras.missing, ms: Date.now() - t0,
+    activeFromPosthog: oph != null, newMissing: extras.missing, fx: d.fx, ms: Date.now() - t0,
   };
 }

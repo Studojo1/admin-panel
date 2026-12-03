@@ -12,6 +12,8 @@ import { sql } from "drizzle-orm";
 import db from "~/lib/db.server";
 import { CHANNELS, channelOf } from "~/lib/utm-dictionary";
 import { swrCache } from "~/lib/swr-cache";
+import { type FxRates, inrPaiseSql } from "~/lib/fx";
+import { inrRates } from "~/lib/fx.server";
 import {
   ACTIVITY_EVENTS, ANON_STEPS, EXTRA_EVENTS, JOURNEY_NAME_TO_STEP, STEPS, USER_STEPS,
   type Act, type JourneyStepRow, type StuData, type Touch, type WireCall, type WireFail, type WireUser, type WireVisitor,
@@ -112,7 +114,7 @@ export function channelOfTouch(raw: any): string {
   return channelOf(t.source, t.medium, host);
 }
 
-async function load(q: Q, from: number = countFrom(process.env.STU_COUNT_FROM)): Promise<StuData> {
+async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
   // ADMIN-FIX (5 Nov 2026): the journey reads start at the count-from line (sinceReset drops what came before anyway),
   // so the minute's read stays small as the log grows. The account links and first sources stay whole: a first touch
   // and a shared browser can be older than the line.
@@ -255,6 +257,10 @@ async function load(q: Q, from: number = countFrom(process.env.STU_COUNT_FROM)):
   // subscription's amount, unless a credit order already holds that payment id.
   const refunded = hasCol("career_credit_orders", "refunded_paise") ? "coalesce(refunded_paise, 0)" : "0";
   const money = `(amount_paise - ${refunded}) > 0`;
+  // FX-INR (3 Dec 2026): amounts are in the order's own currency (a USD pack holds cents); revenue counts in rupee
+  // paise, other currencies at the day's ECB rate (app/lib/fx.ts).
+  const orderInr = (x: string) => inrPaiseSql(x, hasCol("career_credit_orders", "currency") ? "currency" : "NULL", fx);
+  const subInr = (x: string) => inrPaiseSql(x, hasCol("career_subscriptions", "currency") ? "s.currency" : "NULL", fx);
   const PLAN_NOT_PAID = lit(["test", "grant"]);
   const autopayOn = hasCol("career_plan_grants", "subscription_id") && hasCol("career_subscriptions", "razorpay_subscription_id") && hasCol("career_subscriptions", "test");
   const notAnOrder = hasCol("career_credit_orders", "razorpay_payment_id")
@@ -528,16 +534,16 @@ async function load(q: Q, from: number = countFrom(process.env.STU_COUNT_FROM)):
       perDay.push([kind, `SELECT user_id, ${day(c)} AS day, count(*)::int AS n, 0 AS amt FROM ${T("career_daily_sends")} WHERE channel = 'whatsapp' AND kind = 'picks' AND ${c} IS NOT NULL GROUP BY 1, 2`]);
   }
   if (has("career_credit_orders")) {
-    perDay.push(["pay", `SELECT user_id, ${day("coalesce(paid_at, created_at)")} AS day, count(*)::int AS n, sum(amount_paise - ${refunded})::float8 AS amt FROM ${T("career_credit_orders")} WHERE status IN ('paid', 'refunded') AND NOT test AND ${money} GROUP BY 1, 2`]);
-    perDay.push(["pay_test", `SELECT user_id, ${day("coalesce(paid_at, created_at)")} AS day, count(*)::int AS n, sum(amount_paise)::float8 AS amt FROM ${T("career_credit_orders")} WHERE status IN ('paid', 'refunded') AND test GROUP BY 1, 2`]);
+    perDay.push(["pay", `SELECT user_id, ${day("coalesce(paid_at, created_at)")} AS day, count(*)::int AS n, sum(${orderInr(`amount_paise - ${refunded}`)})::float8 AS amt FROM ${T("career_credit_orders")} WHERE status IN ('paid', 'refunded') AND NOT test AND ${money} GROUP BY 1, 2`]);
+    perDay.push(["pay_test", `SELECT user_id, ${day("coalesce(paid_at, created_at)")} AS day, count(*)::int AS n, sum(${orderInr("amount_paise")})::float8 AS amt FROM ${T("career_credit_orders")} WHERE status IN ('paid', 'refunded') AND test GROUP BY 1, 2`]);
   }
   if (has("career_plans")) {
     perDay.push(["pay", `SELECT user_id, ${day("updated_at")} AS day, count(*)::int AS n, 0 AS amt FROM ${T("career_plans")} WHERE plan <> 'free' AND source <> ALL(${PLAN_NOT_PAID}) GROUP BY 1, 2`]);
     perDay.push(["pay_test", `SELECT user_id, ${day("updated_at")} AS day, count(*)::int AS n, 0 AS amt FROM ${T("career_plans")} WHERE plan <> 'free' AND source = 'test' GROUP BY 1, 2`]);
   }
   if (autopayOn) {
-    perDay.push(["pay", `SELECT g.user_id, ${day("g.created_at")} AS day, count(*)::int AS n, sum(s.amount_paise)::float8 AS amt FROM ${charges(false)} GROUP BY 1, 2`]);
-    perDay.push(["pay_test", `SELECT g.user_id, ${day("g.created_at")} AS day, count(*)::int AS n, sum(s.amount_paise)::float8 AS amt FROM ${charges(true)} GROUP BY 1, 2`]);
+    perDay.push(["pay", `SELECT g.user_id, ${day("g.created_at")} AS day, count(*)::int AS n, sum(${subInr("s.amount_paise")})::float8 AS amt FROM ${charges(false)} GROUP BY 1, 2`]);
+    perDay.push(["pay_test", `SELECT g.user_id, ${day("g.created_at")} AS day, count(*)::int AS n, sum(${subInr("s.amount_paise")})::float8 AS amt FROM ${charges(true)} GROUP BY 1, 2`]);
   }
   if (has("career_outreach_credits"))
     perDay.push(["pay_test", `SELECT user_id, ${day("created_at")} AS day, count(*)::int AS n, 0 AS amt FROM ${T("career_outreach_credits")} WHERE reason = 'test_purchase' GROUP BY 1, 2`]);
@@ -565,6 +571,7 @@ async function load(q: Q, from: number = countFrom(process.env.STU_COUNT_FROM)):
     journeySteps: journeySteps.sort((a, b) => b.events - a.events),
     envs,
     testUsers: tests,
+    fx: { usdInr: fx.inr.USD ?? 0, date: fx.date, source: fx.source },
   };
 }
 
@@ -595,7 +602,7 @@ const cache = swrCache<StuData>({
 export function stuData(fresh = false): Promise<StuData> {
   return cache.get("all", () => {
     const from = countFrom(process.env.STU_COUNT_FROM);
-    return readOnly((q) => load(q, from)).then((d) => sinceReset(d, from));
+    return inrRates().then((fx) => readOnly((q) => load(q, from, fx))).then((d) => sinceReset(d, from));
   }, fresh);
 }
 

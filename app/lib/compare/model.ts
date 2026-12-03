@@ -672,7 +672,7 @@ export function scoreboard(o: WinMetrics, n: WinMetrics, ot: SideTexts = OLD_TEX
   add({ key: "payments", group: g, label: "Payments", kind: "count", better: "up", old: { v: o.payments }, neu: { v: n.payments }, def: "each payment (old: each order; new: each order or autopay charge)" });
   add({ key: "revenue", group: g, label: "Revenue", kind: "inr", better: "up",
     old: { v: o.revenue, note: o.usdCents ? `incl. $${Math.round(o.usdCents / 100)} at ₹${USD_INR}` : undefined }, neu: { v: n.revenue, note: n.usdCents ? `incl. $${Math.round(n.usdCents / 100)} at ₹${USD_INR}` : undefined },
-    def: "money kept, less refunds; dollars at ₹88" });
+    def: "money kept, less refunds; old dollars at ₹88, Stu's other currencies (USD packs) at the day's ECB rate" });
   add({ key: "revenue_day", group: g, label: "Revenue per day", kind: "inr", perDay: true, better: "up", old: perDay(o, o.revenue), neu: perDay(n, n.revenue) });
   add({ key: "rev_signup", group: g, label: "Revenue per sign-up", kind: "inr", better: "up", old: { v: per(o.revenue, o.signups.v) }, neu: { v: per(n.revenue, n.signups.v) }, def: "the window's revenue over its sign-ups" });
   add({ key: "rev_visitor", group: g, label: "Revenue per visitor", kind: "inr", better: "up", old: { v: o.visitors ? o.revenue / o.visitors : null }, neu: { v: n.visitors ? n.revenue / n.visitors : null }, def: "the window's revenue over its distinct visitors" });
@@ -1210,5 +1210,7 @@ export interface CompareEnvelope {
   /** the old side's active days include PostHog's signed-in browsing */
   activeFromPosthog: boolean;
   newMissing: string[];
+  /** FX-INR (3 Dec 2026): the rate Stu's other currencies count at (the Stu dataset's) */
+  fx?: { usdInr: number; date: string | null; source: string };
   ms: number;
 }

@@ -376,7 +376,7 @@ export interface WireDetail {
   resume: { file: string | null; text: string | null };
   call: { at: number; minutes: number; summary: string | null } | null;
   calls: { mode: string; at: number; minutes: number }[];
-  plan: { plan: string | null; grants: { source: string; ends: number | null }[]; orders: { item: string; rupees: number; at: number }[] };
+  plan: { plan: string | null; grants: { source: string; ends: number | null }[]; orders: { item: string; rupees: number; paid?: string; at: number }[] };
   matches: { counts: Record<string, number>; top: { title: string; company: string; where: string; link: string; score: number; state: string; at: number }[] };
   outreach: { company: string; title: string; to: string; status: string; started: number | null; replied: number | null; tag: string | null; reply: string | null; sent: number }[];
   said: { at: number; via: "whatsapp" | "chat"; text: string; tone: Tone }[];

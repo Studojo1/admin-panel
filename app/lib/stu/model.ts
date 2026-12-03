@@ -198,6 +198,8 @@ export interface StuData {
   journeySteps: JourneyStepRow[];
   envs: { env: string; n: number }[];
   testUsers: string[];
+  /** FX-INR (3 Dec 2026): the rate other currencies counted at (rupees a dollar), its ECB day and where it came from */
+  fx?: { usdInr: number; date: string | null; source: string };
 }
 
 // --------------------------------------------------------------------- time
@@ -740,7 +742,7 @@ export const DAILY_METRICS: DailyMetricDef[] = [
   { key: "replies_test", label: "Replies (dry run / test)", group: "Outreach", kind: "test", source: T("career_sequences.replied_at on dry-run sequences"), cell: (d, _f, days, s) => actCell(d, ["reply_test"], days, s, "sum") },
   { key: "plan_views", label: "Plan views", group: "Pay", source: (d) => `${J(d)}: saw_plans (each)`, cell: (d, _f, days, s) => actCell(d, ["plan_view"], days, s, "sum", !d.journeyLive) },
   { key: "paid_users", label: "Paid users (real)", group: "Pay", source: T("money in: career_credit_orders paid, not test, less refunds above zero; autopay charges (career_plan_grants autopay, not refunded, subscription not test, not also an order); career_plans jobs, not test or grant"), cell: (d, _f, days, s) => actCell(d, ["pay"], days, s, "users") },
-  { key: "revenue", label: "Revenue (real, INR)", group: "Pay", kind: "inr", source: T("career_credit_orders amount_paise less refunds, paid and not test; plus each autopay charge at its subscription's amount"), cell: (d, _f, days, s) => actCell(d, ["pay"], days, s, "amount") },
+  { key: "revenue", label: "Revenue (real, INR)", group: "Pay", kind: "inr", source: T("career_credit_orders amount_paise less refunds, paid and not test; plus each autopay charge at its subscription's amount; a payment in another currency (a USD pack) in rupees at the day's ECB rate"), cell: (d, _f, days, s) => actCell(d, ["pay"], days, s, "amount") },
   { key: "test_payments", label: "Test payments", group: "Pay", kind: "test", source: T("career_credit_orders test, test autopay charges, career_plans source test (latest change), career_outreach_credits test_purchase"), cell: (d, _f, days, s) => actCell(d, ["pay_test"], days, s, "sum") },
 ];
 

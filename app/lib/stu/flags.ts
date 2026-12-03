@@ -225,6 +225,8 @@ export interface BuildCtx {
   now: number;
   /** job id to "Title at Company", for the weak picks */
   jobs?: Map<string, string>;
+  /** FX-INR (3 Dec 2026): a payment in another currency as paid with the rupees beside it (app/lib/fx.ts fmtPayment) */
+  fmtPay?: (minor: number, currency: string) => string;
 }
 
 const num = (x: unknown): number => Number(x) || 0;
@@ -283,9 +285,9 @@ export function buildFlag(type: string, r: any, ctx: BuildCtx): Built | null {
     case "WA_UNANSWERED":
       return { what: "Wrote on WhatsApp and got no reply", evidence: [`${plural(num(r.n), "message")} unanswered after 2 minutes`, `latest ${fmtMins(num(r.mins))} ago`] };
     case "CHECKOUT_ABANDONED":
-      return { what: r.kind === "autopay" ? "Started autopay and never finished" : "Started a checkout and never paid", evidence: [`${r.item || "order"}`, `${money(r.amount_paise, r.currency)}`, r.later_paid ? "paid another order later" : "no later payment"] };
+      return { what: r.kind === "autopay" ? "Started autopay and never finished" : "Started a checkout and never paid", evidence: [`${r.item || "order"}`, `${money(r.amount_paise, r.currency, ctx.fmtPay)}`, r.later_paid ? "paid another order later" : "no later payment"] };
     case "PAID_NOT_GRANTED":
-      return { what: "Paid, but no credits or plan were granted", evidence: [`order ${r.id}`, `${r.item || "order"}`, `${money(r.amount_paise, r.currency)}`, `paid ${fmtMins(num(r.mins))} ago`] };
+      return { what: "Paid, but no credits or plan were granted", evidence: [`order ${r.id}`, `${r.item || "order"}`, `${money(r.amount_paise, r.currency, ctx.fmtPay)}`, `paid ${fmtMins(num(r.mins))} ago`] };
     case "OPEN_TICKET":
       return { what: `Support ticket still open${r.category ? `: ${String(r.category).replace(/_/g, " ")}` : ""}`, evidence: [`ticket ${r.id}`, `${r.priority || "normal"} priority`, `opened ${fmtMins(num(r.mins))} ago`] };
     default:
@@ -299,11 +301,12 @@ export function fmtMins(m: number): string {
   return `${Math.round(m / 1440)} days`;
 }
 
-function money(paise: unknown, currency: unknown): string {
+function money(paise: unknown, currency: unknown, fmtPay?: BuildCtx["fmtPay"]): string {
   const v = Number(paise);
   if (!Number.isFinite(v)) return "amount not saved";
   const cur = String(currency || "INR").toUpperCase();
-  return cur === "INR" ? `Rs ${(v / 100).toLocaleString("en-IN", { maximumFractionDigits: 0 })}` : `${(v / 100).toFixed(2)} ${cur}`;
+  if (cur === "INR") return `Rs ${(v / 100).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+  return fmtPay ? fmtPay(v, cur) : `${(v / 100).toFixed(2)} ${cur}`;
 }
 
 // -------------------------------------------------------------------- counts
