@@ -2,6 +2,8 @@
 // (api/routes_admin.py), ported to read the same tables directly. Same rules,
 // same numbers, same JSON. Runs inside readOnly() (./db.server.ts).
 import type { Query, Row } from "./db.server";
+import { inrPaiseSql, toInrPaise } from "~/lib/fx";
+import { inrRates } from "~/lib/fx.server";
 import { micros, pyIso, pyOr, pyRound, truthy } from "./py";
 
 // ── Stage tables (routes_admin.py) ──────────────────────────────────────────
@@ -137,7 +139,11 @@ export async function overview(q: Query) {
     [SYSTEM_PROCESSING_STATUSES],
   );
   const paidOrders = await one(`SELECT count(*) AS n FROM payment_orders WHERE status = 'paid'`);
-  const revenue = await one(`SELECT coalesce(sum(amount_cents), 0) AS n FROM payment_orders WHERE status = 'paid'`);
+  // FX-INR (3 Dec 2026): these sums were rupee paise and dollar cents added together, shown as rupees. Now in rupee
+  // paise, dollars at the day's ECB rate (app/lib/fx.ts).
+  const fx = await inrRates();
+  const inrCents = inrPaiseSql("amount_cents", "currency", fx);
+  const revenue = await one(`SELECT coalesce(sum(${inrCents}), 0) AS n FROM payment_orders WHERE status = 'paid'`);
 
   const emailMap = statusMap(await q(`SELECT status, count(*) AS n FROM emails_sent GROUP BY status`));
   const totalSent = (emailMap.sent ?? 0) + (emailMap.replied ?? 0);
@@ -168,7 +174,7 @@ export async function overview(q: Query) {
      WHERE created_at >= now() - interval '365 days' GROUP BY month`,
   )) (months[r.month] ??= {}).orders_created = r.n;
   for (const r of await q(
-    `SELECT to_char(created_at, 'YYYY-MM') AS month, coalesce(sum(amount_cents), 0) AS n FROM payment_orders
+    `SELECT to_char(created_at, 'YYYY-MM') AS month, coalesce(sum(${inrCents}), 0) AS n FROM payment_orders
      WHERE status = 'paid' AND created_at >= now() - interval '365 days' GROUP BY month`,
   )) (months[r.month] ??= {}).revenue_cents = Math.trunc(r.n);
   for (const r of await q(
@@ -261,6 +267,7 @@ function isStuck(order: Row | undefined | null): boolean | null {
 }
 
 export async function users(q: Query, p: { limit: number; offset: number; search: string; statusFilter: string }) {
+  const fx = await inrRates();
   const where: string[] = [];
   const values: unknown[] = [];
   const inner = p.statusFilter
@@ -292,7 +299,7 @@ export async function users(q: Query, p: { limit: number; offset: number; search
     const campaigns = await campaignsForUser(q, u.id);
     const running = campaigns.find((c) => c.status === "running");
     const [{ n: totalPaid }] = await q(
-      `SELECT coalesce(sum(amount_cents), 0) AS n FROM payment_orders WHERE user_id = $1 AND status = 'paid'`,
+      `SELECT coalesce(sum(${inrPaiseSql("amount_cents", "currency", fx)}), 0) AS n FROM payment_orders WHERE user_id = $1 AND status = 'paid'`,
       [u.id],
     );
     const [credit] = await q(`SELECT total_credits, used_credits FROM user_credits WHERE user_id = $1 LIMIT 1`, [u.id]);
@@ -702,6 +709,7 @@ function roundOrNull(v: unknown): number | null {
 }
 
 export async function paidFunnel(q: Query) {
+  const fx = await inrRates();
   const pays = await q(
     `SELECT po.amount_cents, po.currency, po.created_at, u.id AS u_id, u.name AS u_name, u.email AS u_email
      FROM payment_orders po JOIN "user" u ON po.user_id = u.id
@@ -719,8 +727,10 @@ export async function paidFunnel(q: Query) {
   for (const [userId, { user: u, payments: ps }] of buckets) {
     let firstPaid = ps[0].created_at;
     for (const p of ps) if (micros(p.created_at) < micros(firstPaid)) firstPaid = p.created_at;
-    const totalPaid = ps.reduce((a, p) => a + p.amount_cents, 0);
-    const currency = ps[0].currency;
+    // FX-INR (3 Dec 2026): a person who paid in two currencies is totalled in rupees, dollars at the day's ECB rate.
+    const mixed = ps.some((p) => String(p.currency || "INR").toUpperCase() !== String(ps[0].currency || "INR").toUpperCase());
+    const totalPaid = mixed ? ps.reduce((a, p) => a + toInrPaise(p.amount_cents, p.currency, fx), 0) : ps.reduce((a, p) => a + p.amount_cents, 0);
+    const currency = mixed ? "INR" : ps[0].currency;
 
     const orders = await q(`SELECT ${ORDER_COLS} FROM outreach_orders WHERE user_id = $1 ORDER BY created_at ASC`, [userId]);
     const stage: Record<string, string | null> = {};

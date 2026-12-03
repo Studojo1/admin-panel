@@ -6,6 +6,8 @@
 import { sql } from "drizzle-orm";
 import db from "~/lib/db.server";
 import { swrCache } from "~/lib/swr-cache";
+import { inrPaiseSql } from "~/lib/fx";
+import { inrRates } from "~/lib/fx.server";
 import type { StuData } from "~/lib/stu/model";
 import type { RefundRow } from "./model";
 import { visitorsPerDay } from "./posthog.server";
@@ -26,6 +28,7 @@ async function load(d: StuData): Promise<NewDbExtras> {
   const from = new Date(d.countFrom ?? Date.parse("2026-11-03T00:00:00+05:30")).toISOString();
   const idx = new Map(d.users.map((u, i) => [u.id, i]));
   const out: NewDbExtras = { reach: [], positive: [], bounces: [], refunds: [], missing: [] };
+  const fx = await inrRates();
   await db.transaction(
     async (tx) => {
       await tx.execute(sql`SET LOCAL statement_timeout = '15s'`);
@@ -33,6 +36,8 @@ async function load(d: StuData): Promise<NewDbExtras> {
       const cols = await q(`SELECT table_name AS t, column_name AS c FROM information_schema.columns
                              WHERE table_schema = '${S}' AND table_name IN ('career_emails', 'career_sequences', 'career_mail_accounts', 'career_credit_orders', 'career_plan_grants', 'career_subscriptions')`);
       const col = new Set(cols.map((r) => `${r.t}.${r.c}`));
+      // FX-INR (3 Dec 2026): refunds in rupee paise, other currencies at the day's ECB rate, as the Stu dataset's revenue.
+      const inr = (x: string, t: string, c: string) => inrPaiseSql(x, col.has(`${t}.currency`) ? c : "NULL", fx);
       const has = (t: string) => cols.some((r) => r.t === t);
       const rows = (r: any[], push: (i: number, x: any) => void) => {
         for (const x of r) {
@@ -71,14 +76,14 @@ async function load(d: StuData): Promise<NewDbExtras> {
       } else out.missing.push("career_sequences");
       // Refunds, on the day of the payment: [person, day, refunded payments, refunded paise, of them kept nothing].
       if (col.has("career_credit_orders.refunded_paise")) {
-        rows(await q(`SELECT user_id, ${dayTz("coalesce(paid_at, created_at)")} AS d, count(*)::int AS n, sum(refunded_paise)::float8 AS paise,
+        rows(await q(`SELECT user_id, ${dayTz("coalesce(paid_at, created_at)")} AS d, count(*)::int AS n, sum(${inr("refunded_paise", "career_credit_orders", "currency")})::float8 AS paise,
                              count(*) FILTER (WHERE amount_paise - refunded_paise <= 0)::int AS full_n
                         FROM ${S}.career_credit_orders
                        WHERE status IN ('paid', 'refunded') AND NOT test AND coalesce(refunded_paise, 0) > 0 AND coalesce(paid_at, created_at) >= '${from}'
                        GROUP BY 1, 2`), (i, x) => out.refunds.push([i, String(x.d), Number(x.n), Number(x.paise) || 0, Number(x.full_n) || 0]));
       }
       if (col.has("career_plan_grants.subscription_id") && col.has("career_subscriptions.test")) {
-        rows(await q(`SELECT g.user_id, ${dayTz("g.created_at")} AS d, count(*)::int AS n, sum(s.amount_paise)::float8 AS paise
+        rows(await q(`SELECT g.user_id, ${dayTz("g.created_at")} AS d, count(*)::int AS n, sum(${inr("s.amount_paise", "career_subscriptions", "s.currency")})::float8 AS paise
                         FROM ${S}.career_plan_grants g JOIN ${S}.career_subscriptions s ON s.razorpay_subscription_id = g.subscription_id
                        WHERE g.source = 'autopay' AND g.payment_id IS NOT NULL AND g.revoked_at IS NOT NULL AND NOT s.test AND g.created_at >= '${from}'
                        GROUP BY 1, 2`), (i, x) => out.refunds.push([i, String(x.d), Number(x.n), Number(x.paise) || 0, Number(x.n) || 0]));

@@ -66,6 +66,9 @@ jobs:
       # them in Stu ("Your ticket 2: ..."), and the search by email or name
       # plus that number.
       - run: node --test scripts/ticket-label.test.mjs
+      # FX-INR (3 Dec 2026): money totals in rupees, other currencies at the day's ECB rate (12 h cache, 3 s timeout,
+      # FX_USD_INR fallback); a single payment as paid with the rupees beside it.
+      - run: node --test scripts/fx.test.mjs
       # Deploy workflows never write a secret into a Deployment as a literal
       # env value (audit ST-N07).
       - run: bash scripts/ci/check_no_literal_secrets.sh

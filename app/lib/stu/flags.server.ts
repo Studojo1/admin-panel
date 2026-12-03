@@ -4,6 +4,8 @@
 // kept two minutes. Staff, @studojo.com, the test accounts and guests are left out as on every Stu page.
 import { sql, type SQL } from "drizzle-orm";
 import db from "~/lib/db.server";
+import { fmtPayment } from "~/lib/fx";
+import { inrRates } from "~/lib/fx.server";
 import { internalReason, stuData, testUsers } from "./data.server";
 import { maskNumber } from "./auditor";
 import { type Flag, type FlagReport, FLAG_BY_KEY, FLAG_CAP, SEAT_CAP, buildFlag, flagWindow, istDay, newestFirst } from "./flags";
@@ -100,13 +102,16 @@ async function load(from: number, to: number, internal: boolean): Promise<FlagRe
     }
   }
 
+  const fx = await inrRates();
+  const fmtPay = (minor: number, currency: string) => fmtPayment(minor, currency, fx);
+
   // Build the flags, one per student and type (the latest), before the people are known.
   type Draft = Omit<Flag, "email" | "name" | "internal"> & { email?: string; name?: string };
   const drafts = new Map<string, Draft>();
   for (const { q, rows } of results) {
     const type = FLAG_BY_KEY.get(q.type)!;
     for (const r of rows) {
-      const built = buildFlag(q.type, r, { now, jobs });
+      const built = buildFlag(q.type, r, { now, jobs, fmtPay });
       if (!built) continue;
       const who = r.user_id ?? (r.address ? `number ${maskNumber(String(r.address))}` : r.user_email ? String(r.user_email) : String(r.id ?? ""));
       const id = `${q.type}:${who}`;
