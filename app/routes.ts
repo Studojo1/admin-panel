@@ -82,6 +82,7 @@ export default [
   route("api/tickets", "routes/api.tickets.tsx"),
   route("api/tickets/:id", "routes/api.tickets.$id.tsx"),
   route("api/tickets/:id/messages", "routes/api.tickets.$id.messages.tsx"),
+  route("api/tickets/:id/shots/:shotId", "routes/api.tickets.$id.shots.$shotId.tsx"),
   route("api/consultation-signups", "routes/api.consultation-signups.tsx"),
   route("api/utm-campaigns", "routes/api.utm-campaigns.tsx"),
   route("api/utm-report", "routes/api.utm-report.tsx"),
