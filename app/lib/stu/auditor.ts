@@ -156,8 +156,9 @@ export function itemWords(item: string | null): string {
 }
 export const inr = (paise: number | null): string => (paise == null ? "" : `₹${Math.round(paise / 100).toLocaleString("en-IN")}`);
 
-export function orderWords(o: { status: string; item: string | null; amount_paise: number | null; failed_reason: string | null }): string {
-  const what = `${itemWords(o.item)}${o.amount_paise ? ` (${inr(o.amount_paise)})` : ""}`;
+/** amount_text: the amount as paid, when the order is in another currency ("$28.99 (≈ ₹2,696)"); else amount_paise in rupees. */
+export function orderWords(o: { status: string; item: string | null; amount_paise: number | null; failed_reason: string | null; amount_text?: string | null }): string {
+  const what = `${itemWords(o.item)}${o.amount_paise ? ` (${o.amount_text || inr(o.amount_paise)})` : ""}`;
   if (o.status === "failed") return `Payment failed for ${what}: ${o.failed_reason || "no reason given"}`;
   if (o.status === "mismatch") return `Paid for ${what}, but the amount did not match the order`;
   return `Opened checkout for ${what}, never paid`;

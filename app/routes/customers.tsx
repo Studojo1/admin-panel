@@ -513,7 +513,7 @@ function Panel({ id, summary, now, onClose, onDesk, onStar }: {
             <div className="text-sm text-neutral-800">
               <div>Plan: {d.plan.plan || "free"}</div>
               {d.plan.grants.map((g, i) => <div key={i} className="text-xs text-neutral-600">{g.source}{g.ends ? `, until ${fmtDate(g.ends)}` : ""}</div>)}
-              {d.plan.orders.map((o, i) => <div key={i} className="text-xs text-neutral-600">{o.item || "Order"}: ₹{o.rupees.toLocaleString("en-IN")} on {fmtDate(o.at)}</div>)}
+              {d.plan.orders.map((o, i) => <div key={i} className="text-xs text-neutral-600">{o.item || "Order"}: {o.paid ?? `₹${o.rupees.toLocaleString("en-IN")}`} on {fmtDate(o.at)}</div>)}
             </div>
             {d.calls.length > 0 && (
               <div className="mt-2 text-xs text-neutral-500">Calls with Stu: {d.calls.map((x) => `${x.mode} ${fmtDate(x.at)} (${x.minutes} min)`).join(", ")}</div>
