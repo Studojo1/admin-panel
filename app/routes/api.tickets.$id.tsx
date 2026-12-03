@@ -8,6 +8,9 @@ import db from "~/lib/db.server";
 import { ticketName } from "~/lib/ticket-label";
 import { numberedTickets } from "~/lib/ticket-number.server";
 import { sql } from "drizzle-orm";
+import { repeatedText } from "~/lib/ticket-shots";
+import { shotsOf } from "~/lib/ticket-shots.server";
+import { earlierTicketsSql, repeatSql } from "~/lib/ticket-repeat.server";
 
 const ALLOWED_STATUSES = ["open", "in_progress", "resolved", "wont_fix"];
 
@@ -30,10 +33,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 
   const tRes = await db.execute(sql`
     WITH numbered AS (${numberedTickets})
-    SELECT id, user_id, user_email, user_name, category, priority, status,
-           source, context, assignee_email, attachments,
-           created_at, updated_at, closed_at, user_number
-    FROM numbered WHERE id = ${id} LIMIT 1
+    SELECT t.id, t.user_id, t.user_email, t.user_name, t.category, t.priority, t.status,
+           t.source, t.context, t.assignee_email, t.attachments,
+           t.created_at, t.updated_at, t.closed_at, t.user_number,
+           ${repeatSql}
+    FROM numbered t WHERE t.id = ${id} LIMIT 1
   `);
   const ticket = tRes.rows[0];
   if (!ticket) return Response.json({ error: "Not found" }, { status: 404 });
@@ -48,7 +52,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const t = ticket as Record<string, any>;
   const first = mRes.rows[0] as { body?: string } | undefined;
   const name = ticketName({ summary: t.context?.summary, firstMessage: first?.body, category: t.category });
-  return Response.json({ ...t, name, messages: mRes.rows });
+  // TICKET-SHOTS (3 Dec 2026): their screenshots (read only, none without the table) and, when the same person (user id
+  // or email) has earlier tickets, the Repeated words and links to those tickets.
+  const earlier = Number(t.earlier_count) || 0;
+  const [shots, earlierRows] = await Promise.all([
+    shotsOf(id),
+    earlier > 0 ? db.execute(earlierTicketsSql(id)).then((r) => r.rows as Record<string, any>[]).catch(() => []) : Promise.resolve([]),
+  ]);
+  const repeated = repeatedText({ earlier, earlierSameCategory: Number(t.earlier_same_category) || 0, category: t.category });
+  const earlier_tickets = earlierRows.map((e) => ({
+    id: Number(e.id),
+    category: e.category,
+    status: e.status,
+    source: e.source,
+    created_at: e.created_at,
+    name: ticketName({ summary: e.summary, firstMessage: e.first_message, category: e.category }),
+  }));
+  return Response.json({ ...t, name, messages: mRes.rows, shots, repeated, earlier_tickets });
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
