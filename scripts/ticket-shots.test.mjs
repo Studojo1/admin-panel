@@ -50,7 +50,7 @@ test("wiring: the screenshot route is admin only and checks the ticket; nothing 
   const server = read("lib/ticket-shots.server.ts");
   assert.match(server, /AND ticket_id = \$\{ticketId\}/);
   assert.doesNotMatch(server, /\b(INSERT|UPDATE|DELETE|DROP|ALTER)\b/);
-  assert.match(server, /to_regclass\('career_ticket_attachments'\)/);
+  assert.match(server, /to_regclass\('career_agent\.career_ticket_attachments'\)/);
   assert.match(read("routes.ts"), /api\/tickets\/:id\/shots\/:shotId/);
   const list = read("routes/api.tickets.tsx");
   assert.match(list, /repeatSql/);

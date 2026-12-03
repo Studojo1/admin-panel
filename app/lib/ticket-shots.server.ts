@@ -13,7 +13,7 @@ export async function shotsTableThere(): Promise<boolean> {
   if (there && Date.now() - there.at < 60_000) return there.ok;
   let ok = false;
   try {
-    const r = await db.execute(sql`SELECT to_regclass('career_ticket_attachments') IS NOT NULL AS ok`);
+    const r = await db.execute(sql`SELECT to_regclass('career_agent.career_ticket_attachments') IS NOT NULL AS ok`);
     ok = Boolean((r.rows[0] as { ok?: boolean } | undefined)?.ok);
   } catch {
     ok = false;
@@ -28,7 +28,7 @@ export async function shotsOf(ticketId: number): Promise<ShotView[]> {
   try {
     const r = await db.execute(sql`
       SELECT id, ticket_id, message_id, mime, bytes, source, created_at
-        FROM career_ticket_attachments WHERE ticket_id = ${ticketId} ORDER BY created_at ASC, id ASC LIMIT 40
+        FROM career_agent.career_ticket_attachments WHERE ticket_id = ${ticketId} ORDER BY created_at ASC, id ASC LIMIT 40
     `);
     return shotViews(ticketId, r.rows as unknown as ShotRow[]);
   } catch (e) {
@@ -41,7 +41,7 @@ export async function shotsOf(ticketId: number): Promise<ShotView[]> {
 export async function shotBytes(ticketId: number, shotId: number): Promise<{ bytes: Buffer; type: string } | null> {
   if (!blobConfigured() || !(await shotsTableThere())) return null;
   const r = await db.execute(sql`
-    SELECT blob_name, mime FROM career_ticket_attachments WHERE id = ${shotId} AND ticket_id = ${ticketId} LIMIT 1
+    SELECT blob_name, mime FROM career_agent.career_ticket_attachments WHERE id = ${shotId} AND ticket_id = ${ticketId} LIMIT 1
   `);
   const row = r.rows[0] as { blob_name?: string; mime?: string } | undefined;
   const type = shotType(row?.mime);
@@ -55,7 +55,7 @@ export async function shotCounts(ticketIds: number[]): Promise<Record<number, nu
   if (!ticketIds.length || !(await shotsTableThere())) return {};
   try {
     const r = await db.execute(sql`
-      SELECT ticket_id, count(*)::int AS n FROM career_ticket_attachments WHERE ticket_id IN ${ticketIds} GROUP BY ticket_id
+      SELECT ticket_id, count(*)::int AS n FROM career_agent.career_ticket_attachments WHERE ticket_id IN ${ticketIds} GROUP BY ticket_id
     `);
     return Object.fromEntries((r.rows as { ticket_id: number; n: number }[]).map((x) => [Number(x.ticket_id), Number(x.n)]));
   } catch {
