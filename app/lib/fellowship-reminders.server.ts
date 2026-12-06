@@ -5,13 +5,15 @@
 // minutes. Each tick writes down what is due in fellowship_reminder_log (one row per email, keyed, so nothing is
 // sent twice), sends the team's emails at once and at most one fellow email, so fellows' emails go out one at a
 // time, 4 to 6 minutes apart. Email goes through Azure Communication Services from pranav@support.studojo.com,
-// the address our alert emails use (SPF and DKIM pass), never through studojo@gmail.com.
+// the address our alert emails use (SPF and DKIM pass). The one exception: a fellow's reply, passed on to the founder,
+// goes from studojo@gmail.com, so it lands in their inbox like any mail from the team (7 Dec 2026).
 //
 // The founder's switch on /fellowship-program/reminders decides everything: Off sends nothing; Test sends every
 // email to the test address (the founder's own) with whom it was for in the subject; Live sends for real.
 // This switch is separate from EMAILS_PAUSED (29 Oct 2026), which still holds the app's other email: the founder
 // ordered these reminders on 29 Nov 2026.
 import tls from "node:tls";
+import nodemailer, { type Transporter } from "nodemailer";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import { db, pool } from "./db.server";
@@ -189,20 +191,35 @@ export async function sendAcs(to: { name: string; email: string }, email: R.Emai
   }
 }
 
-/** Test sends to the test address, with whom it was for in the subject; Live sends to the person. */
+/** A fellow's reply, passed on to the founder from studojo@gmail.com (a handful a week; reminders never go this way). */
+let gmail: Transporter | null = null;
+async function sendGmail(to: { name: string; email: string }, email: R.Email, replyTo: string, fromName: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const user = (process.env.STUDOJO_GMAIL_USER || R.INBOX).trim();
+  const pass = (process.env.STUDOJO_GMAIL_APP_PASSWORD || "").replace(/\s+/g, "");
+  if (!pass) return { ok: false, error: "STUDOJO_GMAIL_APP_PASSWORD is not set" };
+  gmail ??= nodemailer.createTransport({ host: "smtp.gmail.com", port: 587, secure: false, requireTLS: true, auth: { user, pass }, connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000 });
+  try {
+    await gmail.sendMail({ from: { name: fromName.replace(/[<>"\r\n]/g, ""), address: user }, to: { name: to.name, address: to.email }, replyTo, subject: email.subject, text: email.text, html: emailHtml(email.text) });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: `Gmail: ${(e as Error).message}` };
+  }
+}
+
 /**
  * Live sends. Preview (the switch's middle setting, mode "test") sends nothing at all, not even to the founder (2 Dec
  * 2026: "don't spam my mail"): the email is only written down, and the page shows it as "Would have gone".
  */
-async function deliver(st: Settings, to: R.Person, email: R.Email, replyTo: string): Promise<{ ok: boolean; preview?: boolean; error?: string; sentTo: string | null }> {
+async function deliver(st: Settings, to: R.Person, email: R.Email, replyTo: string, viaGmail?: string): Promise<{ ok: boolean; preview?: boolean; error?: string; sentTo: string | null }> {
   if (st.mode === "test") return { ok: true, preview: true, sentTo: null };
+  // A fellow's reply goes to the founder from studojo@gmail.com; if Gmail fails, through Azure, so it is never lost.
+  const g = viaGmail ? await sendGmail(to, email, replyTo, viaGmail) : null;
+  if (g?.ok) return { ok: true, sentTo: to.email };
   const r = await sendAcs(to, email, replyTo);
   return r.ok ? { ok: true, sentTo: to.email } : { ok: false, error: r.error, sentTo: to.email };
 }
 const statusOf = (r: { ok: boolean; preview?: boolean }) => (r.preview ? "preview" : r.ok ? "sent" : "failed");
-const replyToFor = (kind: R.Kind) => (kind === "daily-report" || kind === "reply-ack" ? R.REPORT_REPLY_TO : R.FELLOW_REPLY_TO);
-/** A fellow still onboarding replies into the inbox the server reads, so their reply stops the nudges and reaches the founder. */
-const fellowReplyTo = (onboarding: boolean) => (onboarding ? R.REPORT_REPLY_TO : R.FELLOW_REPLY_TO);
+const replyToFor = (kind: R.Kind) => (kind === "daily-report" || kind === "reply-ack" ? R.INBOX : R.TEAM_REPLY_TO);
 
 // ---------------------------------------------------------------- the inbox (the founder's "send reminder")
 /** A small IMAP client: enough to log in, search Gmail and fetch whole messages. */
@@ -289,7 +306,7 @@ async function fetchMail(search: string): Promise<{ uid: string; raw: string }[]
 
 /**
  * Reads studojo@gmail.com, at most every 5 minutes and only while something waits on it: the founder's replies to
- * a report from the last 3 days, and replies from fellows still onboarding. True when something new came in.
+ * a report from the last 3 days, and replies from any fellow we emailed in the last 14 days. True when something new came in.
  */
 async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<boolean> {
   const recent = snap.log.some((l) => l.kind === "daily-report" && l.status === "sent" && l.sentAt && now.getTime() - Date.parse(l.sentAt) < 3 * 86400000);
@@ -333,7 +350,8 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     await sendTeam(st, { key: `reply-ack:${id}`, kind: "reply-ack", audience: "team", to: snap.team.pranav, email: R.composeReplyAck(reportDate, who.map((x) => x.fellow.name)) });
   }
 
-  // A fellow still onboarding wrote back (to a nudge, or to the onboarding email itself): the nudges stop at once and the founder hears.
+  // A fellow wrote back: the founder gets their reply at once. A reply from a fellow still onboarding or out of
+  // stories also stops those daily emails; a reply to a post email stops nothing.
   for (const m of fellows) {
     const parsed = R.parseMessage(m.raw);
     const from = (parsed.headers.from ?? "").toLowerCase();
@@ -344,20 +362,21 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     const key = `onboard-reply:${id}`;
     if (await seen(key)) continue;
     const text = R.replyText(parsed.text).slice(0, 2000);
+    const replyKind: R.Kind = w.which === "post" ? "fellow-reply" : "onboard-reply";
     const inserted = await rows(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, subject, status, mode, meta)
-      VALUES (${keyFor(st.mode, key)}, 'onboard-reply', 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text })}::jsonb)
+      VALUES (${keyFor(st.mode, key)}, ${replyKind}, 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text, which: w.which })}::jsonb)
       ON CONFLICT (key) DO NOTHING RETURNING id`);
     if (!inserted.length) continue;
     news = true;
-    await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text, w.which), replyTo: w.email });
+    await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text, w.which, parsed.headers.subject), replyTo: w.email }, `${w.name} via Studojo`);
     // Anything still waiting to nudge them today is dropped.
-    await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind IN ('onboard-nudge', 'refill-nudge') AND creator_id = ${w.id} AND status = 'queued'`);
+    if (w.which !== "post") await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind IN ('onboard-nudge', 'refill-nudge') AND creator_id = ${w.id} AND status = 'queued'`);
   }
   return news;
 }
 
 // ---------------------------------------------------------------- the tick
-async function sendTeam(st: Settings, p: R.Planned) {
+async function sendTeam(st: Settings, p: R.Planned, viaGmail?: string) {
   const claimed = await rows(sql`
     INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, post_id, subject, body, status, mode, error, meta)
     VALUES (${keyFor(st.mode, p.key)}, ${p.kind}, 'team', ${p.to.name}, ${p.to.email}, ${p.creatorId ?? null}, ${p.postId ?? null}, ${p.email?.subject ?? null}, ${p.email?.text ?? null},
@@ -365,7 +384,7 @@ async function sendTeam(st: Settings, p: R.Planned) {
     ON CONFLICT (key) DO NOTHING RETURNING id
   `);
   if (!claimed.length || p.skip || !p.email) return claimed.length ? "skipped" : null;
-  const r = await deliver(st, p.to, p.email, p.replyTo ?? replyToFor(p.kind));
+  const r = await deliver(st, p.to, p.email, p.replyTo ?? replyToFor(p.kind), viaGmail);
   await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${statusOf(r)}, sent_to = ${r.sentTo}, sent_at = ${r.ok ? new Date() : null}, attempts = 1, error = ${r.ok ? null : r.error ?? null} WHERE id = ${Number(claimed[0].id)}`);
   return statusOf(r);
 }
@@ -400,7 +419,8 @@ async function sendNextFellow(st: Settings, now: Date) {
     return "skipped";
   }
   const to: R.Person = { key: `fellow-${next.creator_id}`, name: String(next.to_name), email: String(next.to_email) };
-  const r = await deliver(st, to, c.email, fellowReplyTo(c.onboard || c.refill));
+  // Every fellow email replies into the inbox the server reads, so each reply reaches the founder.
+  const r = await deliver(st, to, c.email, R.INBOX);
   if (r.ok) {
     await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${statusOf(r)}, sent_to = ${r.sentTo}, sent_at = ${new Date()}, subject = ${c.email.subject}, body = ${c.email.text}, error = NULL WHERE id = ${id}`);
     if (kind === "fellow-day" && (c.onboard || c.refill)) {
