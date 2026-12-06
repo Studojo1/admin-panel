@@ -259,6 +259,25 @@ test("a new fellow's reply reaches the founder", () => {
   assert.match(e.text, /The daily reminders to them have stopped/);
 });
 
+test("any fellow we emailed is watched, so a reply to a post email reaches the founder too (7 Dec 2026)", () => {
+  const now = at("2026-12-07", "09:00");
+  const jay = fellow(12, "Jay Bhangade", { talkedAt: at("2026-11-20", "12:00").toISOString(), lastStoryAt: at("2026-12-04", "12:00").toISOString(), lastWrittenAt: at("2026-12-01", "12:00").toISOString() });
+  const quiet = fellow(13, "Harsh Pratap", { talkedAt: at("2026-11-20", "12:00").toISOString(), lastStoryAt: at("2026-12-04", "12:00").toISOString() });
+  const missed = { key: "fellow-missed:2026-12-04:12", kind: "fellow-missed", status: "sent", creatorId: 12, scheduledFor: null, sentAt: at("2026-12-05", "09:52").toISOString(), createdAt: at("2026-12-05", "09:28").toISOString(), meta: null };
+  const old = { ...missed, key: "fellow-missed:2026-11-10:13", creatorId: 13, sentAt: at("2026-11-11", "10:00").toISOString(), createdAt: at("2026-11-11", "10:00").toISOString() };
+  const w = R.replyWatch(snap(now, { fellows: [jay, quiet], log: [missed, old] }));
+  assert.deepEqual(w.map((x) => [x.email, x.which, x.since]), [[jay.email, "post", missed.sentAt]], "emailed in the last 14 days only");
+  const e = R.composeOnboardAlert(jay, "My exams are on until Monday.", "post", "Re: Your post for Friday isn't up yet");
+  assert.equal(e.subject, `Jay Bhangade replied to "Your post for Friday isn't up yet"`);
+  assert.match(e.text, /"My exams are on until Monday\."/);
+  assert.doesNotMatch(e.text, /have stopped/, "a reply to a post email stops nothing");
+  assert.match(e.text, /Reply to this email to answer them\./);
+  // A reply to a post email doesn't count as a reply to the out-of-stories sequence.
+  const reply = { key: "onboard-reply:j", kind: "fellow-reply", status: "received", creatorId: 12, scheduledFor: null, sentAt: null, createdAt: at("2026-12-05", "20:53").toISOString(), meta: { text: "exams" } };
+  const later = fellow(12, "Jay Bhangade", { ...jay, lastStoryAt: at("2026-12-04", "12:00").toISOString(), lastWrittenAt: at("2026-12-10", "12:00").toISOString() });
+  assert.equal(R.refill(snap(at("2026-12-14", "11:00"), { fellows: [later], log: [reply] }), later).active, true);
+});
+
 test("out of stories: a fellow who stopped talking gets the second sequence, its own wording, daily at 11 am", () => {
   const now = at("2026-12-01", "11:00");
   const base = { onboardingMailAt: null, talkedAt: at("2026-11-10", "12:00").toISOString(), lastStoryAt: at("2026-11-20", "12:00").toISOString(), lastWrittenAt: at("2026-11-25", "12:00").toISOString() };
@@ -305,13 +324,13 @@ test("Preview: an email written down as \"would have gone\" counts as gone, so t
 
 test("wiring: Azure sends (never studojo@gmail.com), Preview sends nothing, Off sends nothing, one tick at a time", () => {
   const src = readFileSync(new URL("../app/lib/fellowship-reminders.server.ts", import.meta.url), "utf8");
-  assert.doesNotMatch(src, /gmail-direct|sendDirectGmail|teamSend/, "reminders never go through studojo@gmail.com");
+  assert.doesNotMatch(src, /gmail-direct|sendDirectGmail|teamSend/, "reminders never go through the app's shared Gmail sender");
   assert.doesNotMatch(src, /new URL\("emails:send/, '"emails:" in a relative URL reads as a scheme');
   for (const f of ["../app/lib/fellowship-reminders.ts", "../app/lib/fellowship-reminders.server.ts", "../app/routes/fellowship-reminders.tsx"]) {
     assert.doesNotMatch(readFileSync(new URL(f, import.meta.url), "utf8"), new RegExp(["pranav", "shastry|anam", "vanshika"].join("")), `${f}: personal addresses stay out of this public repository`);
   }
   assert.match(src, /emails:send\?api-version=/);
-  assert.match(src, /if \(st\.mode === "test"\) return \{ ok: true, preview: true, sentTo: null \};\n  const r = await sendAcs/, "Preview sends nothing, not even to the founder");
+  assert.match(src, /viaGmail\?: string\): Promise<[^\n]*\{\n  if \(st\.mode === "test"\) return \{ ok: true, preview: true, sentTo: null \};\n/, "Preview sends nothing, not even to the founder, before any sender is tried");
   assert.match(src, /if \(st\.mode === "off"\) return/, "Off returns before anything is planned or sent");
   assert.match(src, /pg_try_advisory_lock/);
   assert.match(src, /const keyFor = \(mode: R\.Mode, key: string\) => \(mode === "test" \? TEST_PREFIX \+ key : key\)/, "Test sends are written down apart from Live ones");
@@ -319,7 +338,10 @@ test("wiring: Azure sends (never studojo@gmail.com), Preview sends nothing, Off 
   assert.match(src, /if \(st\.startAt && now\.getTime\(\) < Date\.parse\(st\.startAt\)\) return/, "nothing before the start date");
   assert.match(src, /R\.GAP\.min \* 60000/, "a fellow email waits for the gap after the last one");
   assert.match(src, /kind: "onboard-alert", audience: "team", to: snap\.team\.pranav[^\n]*replyTo: w\.email/, "the founder's alert answers straight to the fellow");
-  assert.match(src, /fellowReplyTo\(c\.onboard \|\| c\.refill\)/, "an onboarding or out-of-stories fellow's replies go to the inbox the server reads");
+  assert.match(src, /const r = await deliver\(st, to, c\.email, R\.INBOX\)/, "every fellow email replies into the inbox the server reads");
+  assert.equal(R.INBOX, "studojo@gmail.com");
+  assert.equal((src.match(/sendGmail\(/g) ?? []).length, 2, "Gmail is used in one place only");
+  assert.match(src, /kind: "onboard-alert"[^\n]*\}, `\$\{w\.name\} via Studojo`\)/, "only a fellow's reply, passed to the founder, goes from studojo@gmail.com");
   const tick = readFileSync(new URL("../app/routes/api.fellowship-reminders-tick.tsx", import.meta.url), "utf8");
   assert.match(tick, /tokenOk\(request\.headers\.get\("x-reminder-token"\)\)/);
   assert.doesNotMatch(readFileSync(new URL("../app/lib/fellowship-reminders.ts", import.meta.url), "utf8"), /career-agent.*send|graph\.facebook/i, "no WhatsApp API");

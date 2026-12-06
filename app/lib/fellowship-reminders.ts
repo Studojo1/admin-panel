@@ -31,7 +31,7 @@ export type Audience = "team" | "fellows";
 export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
-  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge";
+  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -46,10 +46,14 @@ export const teamOf = (pranavEmail: string, vanshikaEmail: string): Team => ({
 
 export const PAGE_BASE = "https://studojo.com/fellowship-growth/";
 export const CALENDAR_URL = "https://admin.studojo.com/fellowship-program/calendar";
-/** Fellows' replies land with the team. */
-export const FELLOW_REPLY_TO = "info@studojo.com";
-/** The founder's reply to the daily report lands in the inbox the server reads (studojo@gmail.com). */
-export const REPORT_REPLY_TO = "studojo@gmail.com";
+/**
+ * The inbox the server reads (studojo@gmail.com). Every fellow email and the founder's daily report reply here, so
+ * no reply goes unseen: each fellow's reply is passed straight on to the founder (7 Dec 2026: two fellows' replies to
+ * "Your post isn't up yet" sat unread in info@studojo.com, which nothing reads).
+ */
+export const INBOX = "studojo@gmail.com";
+/** Team emails (approvals, Vanshika's reminders): a reply reaches the team. */
+export const TEAM_REPLY_TO = "info@studojo.com";
 
 /** Times of day, in minutes after midnight India time. */
 export const AT = {
@@ -205,15 +209,23 @@ export function onboarding(s: Snapshot, f: FellowRow): { active: boolean; day: n
   const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !f.onboardingMailAt ? "no onboarding email yet" : f.talkedAt ? "talking to their page" : repliesOf(s, f).length ? "replied" : "";
   return { active: !why, day: nudges + 1, why: why || "waiting for them to start" };
 }
-/** Fellows whose replies the inbox watches: onboarding still on, or a nudge in the last 14 days. */
+export type ReplyWhich = "onboard" | "refill" | "post";
+const FELLOW_EMAIL_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge"];
+/**
+ * Fellows whose replies the inbox watches, so every reply reaches the founder: onboarding still on, out of stories,
+ * or any email from us in the last 14 days. Only an onboarding or out-of-stories reply stops a sequence.
+ */
 export function replyWatch(s: Snapshot) {
   const since = s.now.getTime() - 14 * 86400000;
   const nudged = (f: FellowRow, kind: Kind) => s.log.some((l) => l.kind === kind && l.creatorId === f.id && Date.parse(l.sentAt ?? l.createdAt) > since);
-  const out: { id: number; name: string; email: string; since: string; which: "onboard" | "refill" }[] = [];
+  const firstEmail = (f: FellowRow) => s.log.filter((l) => FELLOW_EMAIL_KINDS.includes(l.kind) && l.creatorId === f.id && WENT(l.status) && l.sentAt && Date.parse(l.sentAt) > since).map((l) => l.sentAt!).sort()[0];
+  const out: { id: number; name: string; email: string; since: string; which: ReplyWhich }[] = [];
   for (const f of s.fellows) {
     if (!f.email) continue;
+    const first = firstEmail(f);
     if (f.onboardingMailAt && !f.talkedAt && (onboarding(s, f).active || nudged(f, "onboard-nudge"))) out.push({ id: f.id, name: f.name, email: f.email, since: f.onboardingMailAt, which: "onboard" });
     else if (f.lastStoryAt && (refill(s, f).active || nudged(f, "refill-nudge"))) out.push({ id: f.id, name: f.name, email: f.email, since: f.lastStoryAt, which: "refill" });
+    else if (first) out.push({ id: f.id, name: f.name, email: f.email, since: first, which: "post" });
   }
   return out;
 }
@@ -235,10 +247,15 @@ export function composeOnboard(s: Snapshot, creatorId: number): Email | null {
     ].join("\n"),
   };
 }
-export function composeOnboardAlert(f: { name: string }, reply: string, which: "onboard" | "refill" = "onboard"): Email {
+/** A fellow's reply, passed on to the founder. Replying to it answers the fellow. */
+export function composeOnboardAlert(f: { name: string }, reply: string, which: ReplyWhich = "onboard", subject?: string | null): Email {
+  const theirs = (subject ?? "").replace(/^\s*((re|fwd?)\s*:\s*)+/i, "").trim();
+  const what = which === "refill" ? "the new stories reminder" : which === "onboard" ? "the dashboard reminder" : theirs ? `"${theirs}"` : "a fellowship email";
+  const about = which === "refill" ? "the reminder to tell their fellowship page new stories" : which === "onboard" ? "the reminder to start talking to their fellowship page" : what;
   return {
-    subject: `${f.name} replied to the ${which === "refill" ? "new stories" : "dashboard"} reminder`,
-    text: [`${f.name} replied to the reminder to ${which === "refill" ? "tell their fellowship page new stories" : "start talking to their fellowship page"}:`, "", reply.trim() ? `"${reply.trim()}"` : "(an empty reply)", "", "The daily reminders to them have stopped. Reply to this email to answer them."].join("\n"),
+    subject: `${f.name} replied to ${what}`,
+    text: [`${f.name} replied to ${about}:`, "", reply.trim() ? `"${reply.trim()}"` : "(an empty reply)", "",
+      `${which === "post" ? "" : "The daily reminders to them have stopped. "}Reply to this email to answer them.`].join("\n"),
   };
 }
 
