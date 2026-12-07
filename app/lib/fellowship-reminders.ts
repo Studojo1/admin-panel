@@ -31,7 +31,7 @@ export type Audience = "team" | "fellows";
 export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
-  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply";
+  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply" | "missed-twice";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -54,6 +54,14 @@ export const CALENDAR_URL = "https://admin.studojo.com/fellowship-program/calend
 export const INBOX = "studojo@gmail.com";
 /** Team emails (approvals, Vanshika's reminders): a reply reaches the team. */
 export const TEAM_REPLY_TO = "info@studojo.com";
+/**
+ * Any email a fellow sends us from this moment on reaches the founder (7 Dec 2026: "i need all the emails that get
+ * replies to come to me"). Older ones were passed on by hand, so the first check doesn't flood the founder.
+ */
+export const REPLIES_FROM = "2026-12-07T00:00:00+05:30";
+/** Missed posts in this many days before the founder hears: 2 (7 Dec 2026: "after they miss posts 2 times i need to get a mail"). */
+export const MISSES_TO_TELL = 2;
+export const MISS_WINDOW_DAYS = 7;
 
 /** Times of day, in minutes after midnight India time. */
 export const AT = {
@@ -209,23 +217,22 @@ export function onboarding(s: Snapshot, f: FellowRow): { active: boolean; day: n
   const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !f.onboardingMailAt ? "no onboarding email yet" : f.talkedAt ? "talking to their page" : repliesOf(s, f).length ? "replied" : "";
   return { active: !why, day: nudges + 1, why: why || "waiting for them to start" };
 }
-export type ReplyWhich = "onboard" | "refill" | "post";
-const FELLOW_EMAIL_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge"];
+export type ReplyWhich = "onboard" | "refill" | "other";
 /**
- * Fellows whose replies the inbox watches, so every reply reaches the founder: onboarding still on, out of stories,
- * or any email from us in the last 14 days. Only an onboarding or out-of-stories reply stops a sequence.
+ * Fellows whose email the inboxes watch, so everything they send us reaches the founder: every fellow with an email
+ * address. Onboarding and out-of-stories replies count from the start of that sequence (and stop it); any other email
+ * counts from REPLIES_FROM, at most 14 days back.
  */
 export function replyWatch(s: Snapshot) {
   const since = s.now.getTime() - 14 * 86400000;
   const nudged = (f: FellowRow, kind: Kind) => s.log.some((l) => l.kind === kind && l.creatorId === f.id && Date.parse(l.sentAt ?? l.createdAt) > since);
-  const firstEmail = (f: FellowRow) => s.log.filter((l) => FELLOW_EMAIL_KINDS.includes(l.kind) && l.creatorId === f.id && WENT(l.status) && l.sentAt && Date.parse(l.sentAt) > since).map((l) => l.sentAt!).sort()[0];
+  const floor = new Date(Math.max(since, Date.parse(REPLIES_FROM))).toISOString();
   const out: { id: number; name: string; email: string; since: string; which: ReplyWhich }[] = [];
   for (const f of s.fellows) {
     if (!f.email) continue;
-    const first = firstEmail(f);
     if (f.onboardingMailAt && !f.talkedAt && (onboarding(s, f).active || nudged(f, "onboard-nudge"))) out.push({ id: f.id, name: f.name, email: f.email, since: f.onboardingMailAt, which: "onboard" });
     else if (f.lastStoryAt && (refill(s, f).active || nudged(f, "refill-nudge"))) out.push({ id: f.id, name: f.name, email: f.email, since: f.lastStoryAt, which: "refill" });
-    else if (first) out.push({ id: f.id, name: f.name, email: f.email, since: first, which: "post" });
+    else out.push({ id: f.id, name: f.name, email: f.email, since: floor, which: "other" });
   }
   return out;
 }
@@ -250,13 +257,15 @@ export function composeOnboard(s: Snapshot, creatorId: number): Email | null {
 /** A fellow's reply, passed on to the founder. Replying to it answers the fellow. */
 export function composeOnboardAlert(f: { name: string }, reply: string, which: ReplyWhich = "onboard", subject?: string | null): Email {
   const theirs = (subject ?? "").replace(/^\s*((re|fwd?)\s*:\s*)+/i, "").trim();
-  const what = which === "refill" ? "the new stories reminder" : which === "onboard" ? "the dashboard reminder" : theirs ? `"${theirs}"` : "a fellowship email";
-  const about = which === "refill" ? "the reminder to tell their fellowship page new stories" : which === "onboard" ? "the reminder to start talking to their fellowship page" : what;
-  return {
-    subject: `${f.name} replied to ${what}`,
-    text: [`${f.name} replied to ${about}:`, "", reply.trim() ? `"${reply.trim()}"` : "(an empty reply)", "",
-      `${which === "post" ? "" : "The daily reminders to them have stopped. "}Reply to this email to answer them.`].join("\n"),
-  };
+  const isReply = /^\s*re\s*:/i.test(subject ?? "");
+  const body = ["", reply.trim() ? `"${reply.trim()}"` : "(an empty email)", ""];
+  if (which === "other") {
+    const head = isReply ? `${f.name} replied to "${theirs}"` : theirs ? `${f.name} emailed us: "${theirs}"` : `${f.name} emailed us`;
+    return { subject: head, text: [`${head}:`, ...body, "Reply to this email to answer them."].join("\n") };
+  }
+  const what = which === "refill" ? "the new stories reminder" : "the dashboard reminder";
+  const about = which === "refill" ? "the reminder to tell their fellowship page new stories" : "the reminder to start talking to their fellowship page";
+  return { subject: `${f.name} replied to ${what}`, text: [`${f.name} replied to ${about}:`, ...body, "The daily reminders to them have stopped. Reply to this email to answer them."].join("\n") };
 }
 
 // ---------------------------------------------------------------- out of stories
@@ -358,6 +367,10 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   if (isPostingDay(yesterday, s.postingDays) && inWindow(minutes, AT.report, LATE.report)) {
     const items = dueOn(s, yesterday);
     add({ key: `report:${yesterday}`, kind: "daily-report", audience: "team", to: PRANAV, meta: { reportDate: yesterday }, ...(items.length ? { email: composeReport(items, yesterday) } : { skip: `Nobody had a post due ${dayLabel(yesterday)}` }) });
+    // Fellows who have now missed 2 posts: one email to the founder, right after the report.
+    const twice = missedTwice(s);
+    add({ key: `missed2:${today}`, kind: "missed-twice", audience: "team", to: PRANAV, meta: { postIds: twice.flatMap((x) => x.posts.map((p) => p.id)), creatorIds: twice.map((x) => x.fellow.id) },
+      ...(twice.length ? { email: composeMissedTwice(twice) } : { skip: `Nobody has missed ${MISSES_TO_TELL} posts` }) });
   }
 
   const posting = isPostingDay(today, s.postingDays);
@@ -383,7 +396,8 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
       add({ key: `fellow-day:${today}:${x.fellow.id}`, kind: "fellow-day", audience: "fellows", to: { key: `fellow-${x.fellow.id}`, name: x.fellow.name, email: x.fellow.email! }, creatorId: x.fellow.id, scheduledFor: nextSlot() });
     }
   }
-  // The founder's "send reminder": folded into that fellow's 10 am email when it hasn't gone yet, otherwise its own email.
+  // Missed posts (automatic from 10 am the next day, or the founder's "send reminder"): folded into that fellow's
+  // 10 am email when it hasn't gone yet, otherwise its own email.
   for (const ask of openAsks(s)) {
     const f = byId.get(ask.creatorId);
     if (!f || f.friend || !f.email) continue;
@@ -414,10 +428,22 @@ function shuffle<T>(xs: T[], rand: () => number) {
   return a;
 }
 
-/** The founder's "send reminder" replies not yet delivered: one entry per fellow and report day. Missed posts that went up since are dropped. */
+/**
+ * Missed posts still to remind fellows of, one entry per fellow and day: yesterday's, automatically from 10 am
+ * (7 Dec 2026: "start sending reminder mails to people who have missed posts"), and any day the founder asked for
+ * with "send reminder". Missed posts that went up since are dropped.
+ */
 export function openAsks(s: Snapshot) {
   const have = new Set(s.log.map((l) => l.key));
   const out: { reportDate: string; creatorId: number }[] = [];
+  const { date: today, minutes } = ist(s.now);
+  const yesterday = addDays(today, -1);
+  if (isPostingDay(yesterday, s.postingDays) && minutes >= AT.fellowEmail) {
+    for (const x of notPostedOn(s, yesterday)) {
+      if (!x.fellow.email || have.has(`fellow-missed:${yesterday}:${x.fellow.id}`)) continue;
+      out.push({ reportDate: yesterday, creatorId: x.fellow.id });
+    }
+  }
   for (const l of s.log) {
     if (l.kind !== "reminder-request" || l.status !== "received") continue;
     const reportDate = String(l.meta?.reportDate ?? "");
@@ -430,6 +456,31 @@ export function openAsks(s: Snapshot) {
   return out;
 }
 export const missedPosts = (s: Snapshot, creatorId: number, date: string) => s.posts.filter((p) => p.creatorId === creatorId && p.due === date && counts(p) && !isUp(p));
+
+/**
+ * Fellows (not friends) with MISSES_TO_TELL or more missed posts in the last MISS_WINDOW_DAYS that the founder hasn't
+ * been told about yet. A missed post: due before today and still not up. Each email resets the count for the posts in it.
+ */
+export function missedTwice(s: Snapshot) {
+  const today = ist(s.now).date, from = addDays(today, -MISS_WINDOW_DAYS);
+  const told = new Set<number>();
+  for (const l of s.log) if (l.kind === "missed-twice" && WENT(l.status) && Array.isArray(l.meta?.postIds)) for (const id of l.meta!.postIds as unknown[]) told.add(Number(id));
+  return s.fellows.filter((f) => !f.friend).map((f) => ({
+    fellow: f,
+    posts: s.posts.filter((p) => p.creatorId === f.id && p.due < today && p.due >= from && counts(p) && !isUp(p) && !told.has(p.id)).sort((a, b) => a.due.localeCompare(b.due)),
+  })).filter((x) => x.posts.length >= MISSES_TO_TELL).sort((a, b) => b.posts.length - a.posts.length || a.fellow.name.localeCompare(b.fellow.name));
+}
+export function composeMissedTwice(items: ReturnType<typeof missedTwice>): Email {
+  const subject = items.length === 1 ? `${items[0].fellow.name} has missed ${items[0].posts.length} posts` : `${items.length} fellows have missed ${MISSES_TO_TELL} or more posts`;
+  const lines = [`${items.length === 1 ? "This fellow has" : "These fellows have"} missed ${MISSES_TO_TELL} or more posts in the last ${MISS_WINDOW_DAYS} days (posts still not up on LinkedIn):`, ""];
+  for (const x of items) {
+    const url = pageUrl(x.fellow);
+    lines.push(`${x.fellow.name}: ${plural(x.posts.length, "missed post")}`, ...x.posts.map((p) => `- ${dayLabel(p.due)}: "${p.title}"`),
+      `WhatsApp: ${x.fellow.whatsapp || "none on file"}${x.fellow.email ? ` | Email: ${x.fellow.email}` : ""}`, ...(url ? [url] : []), "");
+  }
+  lines.push(`You'll hear about a fellow again after ${MISSES_TO_TELL} more missed posts.`);
+  return { subject, text: lines.join("\n").trim() };
+}
 
 /**
  * A fellow email as it goes out: today's posts still not up, plus any day the founder asked to be reminded of.
@@ -542,7 +593,7 @@ export function composeReport(items: ReturnType<typeof dueOn>, date: string): Em
   const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`, ""];
   if (down.length) lines.push("Not posted:", ...down.map((x) => `- ${x.fellow.name}: "${x.posts.filter((p) => !isUp(p)).map((p) => p.title).join('", "')}"`), "");
   if (up.length) lines.push("Posted:", ...up.map((x) => `- ${x.fellow.name}${x.posts[0].postUrl ? `: ${x.posts[0].postUrl}` : ""}`), "");
-  if (down.length) lines.push(`Reply "send reminder" to this email and the ${plural(down.length, "fellow")} who didn't post will get a reminder email.`);
+  if (down.length) lines.push(`The ${plural(down.length, "fellow")} who didn't post get a reminder email at 10 am today, inside their email for today's post when they have one. Reply "send reminder" to send them now instead.`);
   return { subject: `${REPORT_SUBJECT}: ${dayLabel(date)}`, text: lines.join("\n").trim() };
 }
 export const WHATSAPP_MESSAGE = "Hi! Today's post isn't up on LinkedIn yet. It's ready on your fellowship page. Once it's up, please paste the post's link on your page. Team Studojo";
@@ -575,7 +626,7 @@ export interface ViewLogRow {
 export interface ViewInput {
   now: Date; s: Snapshot; log: ViewLogRow[];
   settings: { mode: Mode; testTo: string; startAt: string | null; updatedBy: string | null; updatedAt: string | null; lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null };
-  health: { sending: boolean; sender: string; inbox: boolean; team: boolean };
+  health: { sending: boolean; sender: string; inbox: boolean; infoInbox: boolean; team: boolean };
 }
 /**
  * What the page shows: the switch and what went out, the team's emails and the fellows' apart. Only what went out

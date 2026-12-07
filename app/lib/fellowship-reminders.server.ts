@@ -281,10 +281,19 @@ class Imap {
 const quote = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
 /** Messages in studojo@gmail.com matching a Gmail search (the founder's replies to the report, fellows' replies). */
-async function fetchMail(search: string): Promise<{ uid: string; raw: string }[]> {
-  const user = (process.env.STUDOJO_GMAIL_USER || "studojo@gmail.com").trim();
-  const pass = (process.env.STUDOJO_GMAIL_APP_PASSWORD || "").replace(/\s+/g, "");
-  if (!pass) throw new Error("STUDOJO_GMAIL_APP_PASSWORD is not set");
+/**
+ * The two inboxes fellows write to: studojo@gmail.com (where every reminder now replies) and info@studojo.com (where
+ * older emails replied, and where fellows write on their own). info@ is read once its app password is set.
+ */
+const INBOXES = {
+  gmail: { user: () => (process.env.STUDOJO_GMAIL_USER || R.INBOX).trim(), pass: () => (process.env.STUDOJO_GMAIL_APP_PASSWORD || "").replace(/\s+/g, ""), env: "STUDOJO_GMAIL_APP_PASSWORD" },
+  info: { user: () => (process.env.INFO_GMAIL_USER || R.TEAM_REPLY_TO).trim(), pass: () => (process.env.INFO_GMAIL_APP_PASSWORD || "").replace(/\s+/g, ""), env: "INFO_GMAIL_APP_PASSWORD" },
+} as const;
+const infoReady = () => Boolean(INBOXES.info.pass());
+async function fetchMail(search: string, box: keyof typeof INBOXES = "gmail"): Promise<{ uid: string; raw: string }[]> {
+  const user = INBOXES[box].user();
+  const pass = INBOXES[box].pass();
+  if (!pass) throw new Error(`${INBOXES[box].env} is not set`);
   const c = new Imap();
   try {
     await c.open("imap.gmail.com");
@@ -313,10 +322,15 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
   const watch = R.replyWatch(snap);
   if ((!recent && !watch.length) || (st.lastInboxAt && now.getTime() - Date.parse(st.lastInboxAt) < 5 * 60000)) return false;
   await db.execute(sql`UPDATE fellowship_reminder_settings SET last_inbox_at = now() WHERE id = 1`);
-  let reports: { uid: string; raw: string }[] = [], fellows: { uid: string; raw: string }[] = [];
+  let reports: { uid: string; raw: string }[] = [], fellows: { uid: string; raw: string; floor?: string }[] = [];
   try {
     if (recent) reports = await fetchMail(`from:${snap.team.pranav.email} subject:"${R.REPORT_SUBJECT}" newer_than:3d`);
-    if (watch.length) fellows = await fetchMail(`from:(${watch.map((w) => w.email).join(" OR ")}) newer_than:14d`);
+    if (watch.length) {
+      const q = `from:(${watch.map((w) => w.email).join(" OR ")}) newer_than:14d`;
+      fellows = await fetchMail(q);
+      // info@studojo.com: only from REPLIES_FROM on (what came before was passed on by hand).
+      if (infoReady()) fellows.push(...(await fetchMail(q, "info")).map((m) => ({ ...m, uid: `info-${m.uid}`, floor: R.REPLIES_FROM })));
+    }
     await db.execute(sql`UPDATE fellowship_reminder_settings SET last_inbox_error = NULL WHERE id = 1`);
   } catch (e) {
     await db.execute(sql`UPDATE fellowship_reminder_settings SET last_inbox_error = ${(e as Error).message.slice(0, 300)} WHERE id = 1`);
@@ -350,19 +364,19 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     await sendTeam(st, { key: `reply-ack:${id}`, kind: "reply-ack", audience: "team", to: snap.team.pranav, email: R.composeReplyAck(reportDate, who.map((x) => x.fellow.name)) });
   }
 
-  // A fellow wrote back: the founder gets their reply at once. A reply from a fellow still onboarding or out of
-  // stories also stops those daily emails; a reply to a post email stops nothing.
+  // A fellow wrote to either inbox: the founder gets it at once. A reply from a fellow still onboarding or out of
+  // stories also stops those daily emails; any other email stops nothing.
   for (const m of fellows) {
     const parsed = R.parseMessage(m.raw);
     const from = (parsed.headers.from ?? "").toLowerCase();
     const w = watch.find((x) => from.includes(x.email.toLowerCase()));
     const sentAt = Date.parse(parsed.headers.date ?? "");
-    if (!w || (Number.isFinite(sentAt) && sentAt < Date.parse(w.since))) continue;
+    if (!w || (Number.isFinite(sentAt) && (sentAt < Date.parse(w.since) || (m.floor && sentAt < Date.parse(m.floor))))) continue;
     const id = idOf(parsed, m.uid);
     const key = `onboard-reply:${id}`;
     if (await seen(key)) continue;
     const text = R.replyText(parsed.text).slice(0, 2000);
-    const replyKind: R.Kind = w.which === "post" ? "fellow-reply" : "onboard-reply";
+    const replyKind: R.Kind = w.which === "other" ? "fellow-reply" : "onboard-reply";
     const inserted = await rows(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, subject, status, mode, meta)
       VALUES (${keyFor(st.mode, key)}, ${replyKind}, 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text, which: w.which })}::jsonb)
       ON CONFLICT (key) DO NOTHING RETURNING id`);
@@ -370,7 +384,7 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     news = true;
     await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text, w.which, parsed.headers.subject), replyTo: w.email }, `${w.name} via Studojo`);
     // Anything still waiting to nudge them today is dropped.
-    if (w.which !== "post") await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind IN ('onboard-nudge', 'refill-nudge') AND creator_id = ${w.id} AND status = 'queued'`);
+    if (w.which !== "other") await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind IN ('onboard-nudge', 'refill-nudge') AND creator_id = ${w.id} AND status = 'queued'`);
   }
   return news;
 }
@@ -501,7 +515,7 @@ export async function reminderView(now = new Date()) {
   return R.buildView({
     now, s, log,
     settings: { mode: st.mode, testTo: st.testTo, startAt: st.startAt, updatedBy: st.updatedBy, updatedAt: st.updatedAt, lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError },
-    health: { sending: sendingReady(), sender: SENDER, inbox: Boolean((process.env.STUDOJO_GMAIL_APP_PASSWORD || "").trim()), team: Boolean(st.team) },
+    health: { sending: sendingReady(), sender: SENDER, inbox: Boolean(INBOXES.gmail.pass()), infoInbox: infoReady(), team: Boolean(st.team) },
   });
 }
 export type ReminderView = Awaited<ReturnType<typeof reminderView>>;

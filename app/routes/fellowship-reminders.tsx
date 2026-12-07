@@ -24,7 +24,7 @@ interface LogRow {
 }
 interface View {
   now: string; today: string; mode: Mode; testTo: string; startAt: string | null; updatedBy: string | null; updatedAt: string | null;
-  health: { lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null; sending: boolean; sender: string; inbox: boolean; team: boolean };
+  health: { lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null; sending: boolean; sender: string; inbox: boolean; infoInbox: boolean; team: boolean };
   counts: { active: number };
   log: LogRow[];
 }
@@ -51,7 +51,7 @@ const KIND: Record<string, string> = {
   approval: "Approval request", "approval-12h": "12 hours, no action", "daily-report": "Daily report", "safety-net": "Safety net", "sat-need": "Saturday: posts needed",
   "sun-deadline": "Sunday deadline", "sun-group": "Group message to paste", "wa-list": "9 pm WhatsApp list", "reminder-request": "Your reply", "reply-ack": "Reply confirmed",
   "fellow-day": "Today's post", "fellow-missed": "Yesterday's post",
-  "onboard-nudge": "Talk to your page", "refill-nudge": "New stories needed", "onboard-reply": "Their reply", "fellow-reply": "Their reply", "onboard-alert": "Their reply, passed to you",
+  "onboard-nudge": "Talk to your page", "refill-nudge": "New stories needed", "onboard-reply": "Their reply", "fellow-reply": "Their reply", "onboard-alert": "Their reply, passed to you", "missed-twice": "Missed 2 posts",
 };
 const STATUS: Record<string, { label: string; cls: string }> = {
   sent: { label: "Sent", cls: "pill-active" }, preview: { label: "Would have gone", cls: "pill-new" }, queued: { label: "Waiting its turn", cls: "pill-new" }, sending: { label: "Sending", cls: "pill-new" },
@@ -168,7 +168,7 @@ function Switch({ V, setV }: { V: View; setV: (v: View) => void }) {
         {!H.team ? <li className="bad">Your and Vanshika's email addresses aren't set, so nothing can be sent</li> : null}
         <li className={H.sending ? "ok" : "bad"}>{H.sending ? `Email sending is set up (${H.sender})` : "Email sending isn't set up on the server"}</li>
         <li className={H.lastInboxError ? "bad" : H.inbox ? "ok" : "bad"}>
-          {H.lastInboxError ? `Reading your replies failed: ${H.lastInboxError}` : H.inbox ? `Your replies are read from studojo@gmail.com${H.lastInboxAt ? `, last checked ${ago(H.lastInboxAt, V.now)}` : ""}` : "The studojo@gmail.com password isn't set, so replies can't be read"}
+          {H.lastInboxError ? `Reading your replies failed: ${H.lastInboxError}` : H.inbox ? `Replies are read from studojo@gmail.com${H.infoInbox ? " and info@studojo.com" : " (not yet from info@studojo.com: its app password isn't set)"}${H.lastInboxAt ? `, last checked ${ago(H.lastInboxAt, V.now)}` : ""}` : "The studojo@gmail.com password isn't set, so replies can't be read"}
         </li>
       </ul>
     </section>

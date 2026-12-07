@@ -113,6 +113,7 @@ jobs:
           # CronJobs use), and the shared secret the reminders CronJob sends with each tick.
           secret_ref_optional ACS_CONNECTION_STRING acs-email-connection-string
           secret_ref_optional FELLOWSHIP_REMINDER_TOKEN fellowship-reminder-token
+          secret_ref_optional INFO_GMAIL_APP_PASSWORD info-gmail-app-password
           secret_audit
 
       - name: Two replicas across nodes, with a PDB
