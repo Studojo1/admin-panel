@@ -24,7 +24,9 @@ type Kind = "personal" | "studojo";
 interface Feedback { id: string; t: string; text: string; by?: string; resolvedAt?: string; reply?: string }
 interface Version { t: string; by: "claude" | "team"; title: string; body: string; note?: string }
 interface Verdict { level: "good" | "okay" | "bad" | "ugly" | null; ratio: number | null; base: number | null; basis: string | null }
-interface Review { approvedAt: string; approvedBy: string | null; angle: string; claudeTitle: string; claudeBody: string; editedByTeam: boolean; feedback: Feedback[]; blocked?: { at: string; by: string; reason: string } | null; teamPhotos?: string[] }
+interface Review { approvedAt: string; approvedBy: string | null; angle: string; claudeTitle: string; claudeBody: string; editedByTeam: boolean; feedback: Feedback[]; blocked?: { at: string; by: string; reason: string } | null; teamPhotos?: string[];
+  /** Each time the post was missed and moved up the calendar (fellowship-rollover.server.ts). */
+  moved?: { from: string; to: string; at: string; why?: string }[] }
 interface Post {
   id: number; creatorId: number; title: string; body: string; kind: Kind; due: string; status: string; copiedAt: string | null; ownLine: string | null;
   postedAt: string | null; url: string | null; impressions: number | null; reactions: number | null; comments: number | null; screenshot: string | null;
@@ -82,7 +84,7 @@ const TOUR: TourStep[] = [
   { sel: '[data-tour="cal-goal"]', title: "The goal and this week", body: "Studojo post impressions so far against the 1M goal and the founder's plan (only Studojo posts count). Underneath: posts done of those due this week, fellows active, who's at risk, and numbers still to come in." },
   { sel: '[data-tour="cal-attention"]', title: "Needs attention today", body: "Today's to-do list. To review: Claude's drafts waiting for approval. Nudge: fellows behind on posts, with an email ready to send in one click. Numbers due, New stories and Ask for stories work the same way." },
   { sel: '[data-tour="cal-review"]', title: "Review posts", body: "Opens every draft, and every fellow's own version of a post, waiting for you. Approve it, edit it, or send it back with a note. Nothing reaches a fellow until someone here approves it." },
-  { sel: '[data-tour="cal-week"]', title: "The week, fellow by fellow", body: "One row per fellow, one column per day, Wednesday to Tuesday. A post's colour shows where it is; the key is above the table. Click a name for the fellow's profile and stories, or a post to open it. The arrows move between weeks." },
+  { sel: '[data-tour="cal-week"]', title: "The week", body: "One column per day, Wednesday to Tuesday, with a name for each post that day. Green: posted. Dark green: numbers updated. Red: missed. Plain: not due yet. Click a colour in the key to see only those, or a name to open the post. The arrows move between weeks." },
   { sel: '[data-tour="cal-results"]', title: "Results and lessons", body: "How each posted post did against that fellow's usual. Next to it are the lessons Claude reads before it writes anything. You can edit them, and Claude follows whatever is there." },
   { sel: '[data-tour="program-switch"]', title: "Dashboard and calendar", body: "Switch to the Program dashboard for the big picture against the plan. Take this tour again any time from Take the tour." },
 ];
@@ -187,7 +189,6 @@ const SLOT: Record<string, Slot> = {
   askedPhoto: { key: "photo", label: "No photo: offered a stock image", icon: "alert" },
   version: { key: "review", label: "Their version to approve", icon: "pen" },
 };
-const LEGEND = ["review", "back", "photo", "ready", "copied", "posted", "numbers", "missed", "blocked", "paused"];
 function postSlot(p: Post, today: string, paused: boolean, friend = false): Slot {
   if (p.status === "blocked") return SLOT.blocked;
   if (p.status === "posted") return p.impressions != null ? SLOT.numbers : SLOT.posted;
@@ -201,6 +202,24 @@ function postSlot(p: Post, today: string, paused: boolean, friend = false): Slot
   return p.copiedAt ? SLOT.copied : SLOT.ready;
 }
 const draftSlot = (d: Draft) => (d.status === "changes" ? SLOT.back : SLOT.review);
+
+// The week calendar shows three states and nothing else (the founder, 8 Dec 2026: "too many numbers and types, just
+// keep it to Posted, Numbers updated, Missed"). Everything not yet due (drafts, approved posts, today's posts, posts
+// on hold) is a plain chip with no colour.
+type CalState = "missed" | "posted" | "numbers" | "plain";
+const CAL_KEYS = ["posted", "numbers", "missed"] as const;
+const CAL: Record<(typeof CAL_KEYS)[number], { label: string; icon: string }> = {
+  posted: { label: "Posted", icon: "check" },
+  numbers: { label: "Numbers updated", icon: "chart" },
+  missed: { label: "Missed", icon: "alert" },
+};
+const CAL_ORDER: Record<CalState, number> = { missed: 0, posted: 1, numbers: 2, plain: 3 };
+function calState(p: Post, today: string, friend: boolean): CalState {
+  if (p.status === "posted") return p.impressions != null ? "numbers" : "posted";
+  // A friend isn't held to the programme's days, and a post on hold is the team's to release.
+  if (p.status !== "blocked" && !friend && p.due < today) return "missed";
+  return "plain";
+}
 function fellowState(f: Fellow): [string, string, string] {
   if (f.status === "paused") return ["paused", "Paused", "pill-paused"];
   // A friend of the team isn't held to the programme's rules, so never "at risk" or "hasn't posted".
@@ -316,11 +335,14 @@ interface DeskProps {
 
 function Desk(P: DeskProps) {
   const { D, toast, week, setWeek, filters: F, drawer, setDrawer } = P;
+  const [only, setOnly] = useState<CalState | null>(null);
   const today = D.today, THIS = D.thisWeek;
   const POST_DAYS = D.rules.postingDays.map((d) => DSHORT.indexOf(d)).filter((i) => i >= 0);
   const PPW = D.rules.postsPerWeek;
   const weekNo = (w: string) => Math.floor(diff(D.programmeStart, w) / 7) + 1;
-  const LAST_WEEK = weekOf(D.rules.goal.by);
+  // As far ahead as anything is planned, and at least next week: the goal's date (30 Nov 2026) has passed, and the
+  // arrows still have to reach the posts written for the weeks after it.
+  const LAST_WEEK = [weekOf(D.rules.goal.by), addDays(D.thisWeek, 7), ...D.fellows.flatMap((f) => [...f.posts, ...f.drafts].map((x) => weekOf(x.due)))].sort().pop()!;
   const range = (w: string) => `${fmt(w)} to ${fmt(addDays(w, 6))}`;
   const byId = (id: number) => D.fellows.find((f) => f.id === id) ?? null;
   const live = D.fellows.filter((f) => f.status !== "removed");
@@ -398,35 +420,39 @@ function Desk(P: DeskProps) {
   const nudgedToday = (f: Fellow) => !!f.nudgedAt && istDay(f.nudgedAt) === today;
 
   // ------------------------------------------------ calendar rows
-  const fields = [...new Set(live.map((f) => f.field || "Other"))].sort();
   const cohorts = [...new Set(live.map((f) => f.cohort).filter(Boolean) as string[])].sort();
-  const postedIn = (f: Fellow, w: string) => f.posts.filter((p) => p.status === "posted" && weekOf(p.due) === w).length;
-  // Posts due that week, as the fellow's own page counts them (on-hold posts left out); with none yet, their weekly plan.
-  const dueIn = (f: Fellow, w: string) => f.posts.filter((p) => p.status !== "blocked" && weekOf(p.due) === w).length || (f.plan?.postsPerWeek ?? PPW);
   const itemsOn = (f: Fellow, date: string) => [...f.drafts.filter((d) => d.due === date).map((d) => ({ d })), ...f.posts.filter((p) => p.due === date).map((p) => ({ p }))];
   const weekEmpty = (f: Fellow, w: string) => ![...f.drafts, ...f.posts].some((x) => weekOf(x.due) === w);
   // Days drawn full width: the posting days, plus any other day with a post this week (launch week's Sunday),
   // so no post shrinks to a dot.
   const WIDE = [0, 1, 2, 3, 4, 5, 6].filter((d) => POST_DAYS.includes(d) || live.some((f) => itemsOn(f, addDays(week, d)).length > 0));
-  const RISK: Record<string, number> = { "at risk": 0, "not posting": 1, new: 2, active: 3, friend: 4, paused: 5 };
-  const list = useMemo(() => {
-    const qq = F.q.trim().toLowerCase();
-    const out = live.filter((f) =>
-      (F.fStatus === "all" || fellowState(f)[0] === F.fStatus) && (F.fField === "all" || (f.field || "Other") === F.fField) &&
-      (F.fCohort === "all" || f.cohort === F.fCohort) && (!qq || `${f.name} ${f.college ?? ""} ${f.field ?? ""}`.toLowerCase().includes(qq)));
-    const act = (f: Fellow) => (f.standing.lastActivity ? -Date.parse(f.standing.lastActivity) : Infinity);
-    const cmp: Record<string, (a: Fellow, b: Fellow) => number> = {
-      attention: (a, b) => RISK[fellowState(a)[0]] - RISK[fellowState(b)[0]] || b.drafts.length - a.drafts.length || postedIn(a, week) - postedIn(b, week) || a.name.localeCompare(b.name),
-      name: (a, b) => a.name.localeCompare(b.name),
-      posted: (a, b) => postedIn(b, week) - postedIn(a, week) || a.name.localeCompare(b.name),
-      run: (a, b) => b.standing.run - a.standing.run || a.name.localeCompare(b.name),
-      completed: (a, b) => b.standing.completedWeeks - a.standing.completedWeeks || a.name.localeCompare(b.name),
-      impressions: (a, b) => b.standing.impressions - a.standing.impressions,
-      active: (a, b) => act(a) - act(b) || a.name.localeCompare(b.name),
-      status: (a, b) => RISK[fellowState(a)[0]] - RISK[fellowState(b)[0]] || a.name.localeCompare(b.name),
-    };
-    return out.sort((a, b) => (cmp[F.sort] ?? cmp.attention)(a, b) * F.dir);
-  }, [live, F.q, F.fStatus, F.fField, F.fCohort, F.sort, F.dir, week]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ------------------------------------------------ the week calendar
+  type CalItem = { key: string; f: Fellow; state: CalState; kind: Kind; title: string; note: string; open: () => void };
+  const qq = F.q.trim().toLowerCase();
+  const shown = live.filter((f) => !qq || `${f.name} ${f.college ?? ""} ${f.field ?? ""}`.toLowerCase().includes(qq));
+  const calItems = (date: string): CalItem[] => {
+    const out: CalItem[] = [];
+    for (const f of shown) {
+      for (const d of f.drafts) {
+        if (d.due === date) out.push({ key: `d${d.id}`, f, state: "plain", kind: d.kind, title: d.title, note: d.status === "changes" ? "draft sent back" : "draft to review", open: () => setDrawer({ mode: "review", id: f.id, draftId: d.id }) });
+      }
+      for (const p of f.posts) {
+        const open = () => setDrawer({ mode: "post", id: f.id, postId: p.id });
+        if (p.due === date) {
+          const st = calState(p, today, f.friend);
+          const note = st === "plain" ? (p.status === "blocked" ? "on hold" : p.due === today ? "due today" : "coming up") : CAL[st].label.toLowerCase();
+          out.push({ key: `p${p.id}`, f, state: st, kind: p.kind, title: p.title, note, open });
+        }
+        // A missed post that moved up the calendar still counts as missed on the day it was meant for. A move made
+        // before its day was over (a week off the team agreed to) isn't a miss.
+        if (!f.friend) for (const m of p.review?.moved ?? []) if (m.from === date && m.from < istDay(m.at)) out.push({ key: `m${p.id}-${m.from}`, f, state: "missed", kind: p.kind, title: p.title, note: `missed, moved to ${fmt(m.to)}`, open });
+      }
+    }
+    return out.sort((x, y) => CAL_ORDER[x.state] - CAL_ORDER[y.state] || x.f.name.localeCompare(y.f.name));
+  };
+  const weekCounts = { posted: 0, numbers: 0, missed: 0, plain: 0 } as Record<CalState, number>;
+  for (let d = 0; d < 7; d++) for (const it of calItems(addDays(week, d))) weekCounts[it.state]++;
 
   const writeWeekCmd = (names: string[], w: string) =>
     `/write-week ${names.join(", ")}: ${PPW} posts ${names.length > 1 ? "each " : ""}for the week of ${fmt(w)} ${day(w).getUTCFullYear()}`;
@@ -436,16 +462,6 @@ function Desk(P: DeskProps) {
     toast(ok ? `Copied. Paste it into Claude Code: it writes the drafts and they land here for review.` : "Couldn't copy. Try again.");
   };
 
-  const sortTh = (key: string, label: string, cls = "") => {
-    const on = F.sort === key;
-    return (
-      <th className={cls} scope="col" aria-sort={on ? (F.dir === 1 ? "ascending" : "descending") : undefined}>
-        <button className="sorter" type="button" onClick={() => { if (F.sort === key) F.setDir(-F.dir); else { F.setSort(key); F.setDir(1); } }}>
-          {label}<Icon id={on && F.dir === -1 ? "up" : "down"} />
-        </button>
-      </th>
-    );
-  };
   const tag = week === THIS ? "This week" : week === addDays(THIS, 7) ? "Next week" : week === addDays(THIS, -7) ? "Last week" : week < THIS ? "Past week" : "Ahead";
 
   return (
@@ -523,93 +539,45 @@ function Desk(P: DeskProps) {
             </div>
             <span className="spacer" />
             {plannable.length ? <button className="btn btn-outline btn-sm" type="button" onClick={() => copyPlan(plannable.map((f) => f.name), week)}><Icon id="wand" />Plan week {weekNo(week)} for {plural(plannable.length, "fellow")}</button> : null}
-            <ul className="legend" aria-label="Post status colours">
-              {LEGEND.map((k) => <li key={k}><span className={`sw slot s-${k}`} style={{ minHeight: 0, padding: 0, width: 14, height: 14 }} />{SLOT[k].label}</li>)}
-            </ul>
+            <div className="wk-key" role="group" aria-label="Show only">
+              {CAL_KEYS.map((k) => (
+                <button key={k} type="button" className={`wk-k c-${k}`} aria-pressed={only === k} onClick={() => setOnly(only === k ? null : k)} title={only === k ? "Show everything" : `Show only ${CAL[k].label.toLowerCase()}`}>
+                  <Icon id={CAL[k].icon} sm />{CAL[k].label}<b>{weekCounts[k]}</b>
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="filters" role="search">
-            <label className="search"><span className="sr">Search fellows</span><Icon id="search" /><input className="input" type="search" placeholder="Search fellows, colleges, fields" value={F.q} onChange={(e) => F.setQ(e.target.value)} autoComplete="off" /></label>
-            <select className="select" aria-label="Status" value={F.fStatus} onChange={(e) => F.setFStatus(e.target.value)}>
-              <option value="all">All statuses</option>
-              {([["at risk", "At risk"], ["not posting", "Hasn't posted"], ["active", "Active"], ["new", "New"], ["paused", "Paused"], ...(friendCount ? [["friend", "Friends, not fellows"] as const] : [])] as const).map(([s, l]) => <option key={s} value={s}>{l} ({live.filter((f) => fellowState(f)[0] === s).length})</option>)}
-            </select>
-            <select className="select" aria-label="Field" value={F.fField} onChange={(e) => F.setFField(e.target.value)}>
-              <option value="all">All fields</option>{fields.map((f) => <option key={f}>{f}</option>)}
-            </select>
-            {cohorts.length > 1 ? <select className="select" aria-label="Cohort" value={F.fCohort} onChange={(e) => F.setFCohort(e.target.value)}><option value="all">All cohorts</option>{cohorts.map((c) => <option key={c} value={c}>Cohort {c}</option>)}</select> : null}
-            <select className="select" aria-label="Sort" value={F.sort} onChange={(e) => { F.setSort(e.target.value); F.setDir(1); }}>
-              {[["attention", "Needs attention first"], ["name", "Name"], ["posted", "Posted this week"], ["run", "Weekly run"], ["completed", "Completed weeks"], ["impressions", "Impressions"], ["active", "Last active"]].map(([v, l]) => <option key={v} value={v}>Sort: {l}</option>)}
-            </select>
-            <span className="count" aria-live="polite">{list.length === live.length ? `All ${plural(live.length, "fellow")}` : `${list.length} of ${plural(live.length, "fellow")}`}</span>
+          <div className="wk-tools" role="search">
+            <label className="search"><span className="sr">Find a fellow</span><Icon id="search" /><input className="input" type="search" placeholder="Find a fellow" value={F.q} onChange={(e) => F.setQ(e.target.value)} autoComplete="off" /></label>
+            {only ? <button className="btn btn-quiet btn-sm" type="button" onClick={() => setOnly(null)}>Show everything</button> : null}
           </div>
           <div className="cal-scroll" tabIndex={0} aria-label="Calendar, scrolls sideways">
-            <table className="grid">
-              <caption className="sr">Posts for week {weekNo(week)}, {range(week)}, by fellow</caption>
-              <colgroup>
-                <col className="k-who" /><col className="k-st" /><col className="k-wk" /><col className="k-imp" /><col className="k-act" />
-                {[0, 1, 2, 3, 4, 5, 6].map((d) => <col key={d} className={WIDE.includes(d) ? "k-on" : addDays(week, d) === today ? "k-today" : "k-off"} />)}
-              </colgroup>
-              <thead>
-                <tr>
-                  {sortTh("name", "Fellow", "c-who")}{sortTh("status", "Status")}{sortTh("posted", week === THIS ? "This week" : `Posted wk ${weekNo(week)}`, "num")}
-                  {sortTh("impressions", "Impressions", "num")}{sortTh("active", "Last active")}
-                  {[0, 1, 2, 3, 4, 5, 6].map((d) => {
-                    const date = addDays(week, d), on = WIDE.includes(d), isToday = date === today;
-                    return <th key={d} className={`d ${on ? "d-on" : "d-off"}${isToday ? " is-today" : ""}`} scope="col"><span className="dd">{on ? DSHORT[d] : DSHORT[d][0]}</span><span className="dn">{day(date).getUTCDate()}</span>{isToday ? <span className="tdy">Today</span> : null}</th>;
-                  })}
-                </tr>
-              </thead>
-              <tbody>
-                {list.length ? list.map((f) => {
-                  const pt = postedIn(f, week);
-                  const joinW = weekOf(f.joined || today);
-                  let days: ReactNode;
-                  if (week < joinW) days = <td className="d" colSpan={7}><span className="span-note">Joined {fmt(f.joined)}</span></td>;
-                  else if (week > THIS && weekEmpty(f, week)) {
-                    const off = (d: number) => <td key={d} className={`d d-off${addDays(week, d) === today ? " is-today" : ""}`} />;
-                    days = <>{off(0)}<td className="d plan-cell" colSpan={5}>{f.status === "paused"
-                      ? <span className="span-note"><Icon id="pause" sm /> Paused. Resume to plan posts.</span>
-                      : <button className="plan-btn" type="button" onClick={() => copyPlan([f.name], week)}><Icon id="wand" />Plan week {weekNo(week)}: copy the Claude Code request</button>}</td>{off(6)}</>;
-                  } else {
-                    days = [0, 1, 2, 3, 4, 5, 6].map((d) => {
-                      const date = addDays(week, d), on = POST_DAYS.includes(d), wide = WIDE.includes(d), isToday = date === today ? " is-today" : "";
-                      const items = itemsOn(f, date);
-                      const label = `${f.name}, ${DSHORT[d]} ${fmt(date)}`;
-                      if (!items.length) {
-                        if (!on) return <td key={d} className={`d d-off${isToday}`} />;
-                        if (f.status === "paused" && date >= today) return <td key={d} className={`d d-on${isToday}`}><span className="slot s-paused" aria-label={`${label}, paused`}><span className="st"><Icon id="pause" />Paused</span></span></td>;
-                        if (date < today) return <td key={d} className={`d d-on${isToday}`} />;
-                        // Posts come from Claude (Vanshika's Claude Code), never typed in here: an open day stays empty.
-                        return <td key={d} className={`d d-on${isToday}`} aria-label={`${label}: nothing planned`} />;
-                      }
-                      const it = items[0];
-                      const s = "d" in it && it.d ? draftSlot(it.d) : postSlot((it as { p: Post }).p, today, f.status === "paused", f.friend);
-                      const title = "d" in it && it.d ? it.d.title : (it as { p: Post }).p.title;
-                      const kind = "d" in it && it.d ? it.d.kind : (it as { p: Post }).p.kind;
-                      const open = () => ("d" in it && it.d ? setDrawer({ mode: "review", id: f.id, draftId: it.d.id }) : setDrawer({ mode: "post", id: f.id, postId: (it as { p: Post }).p.id }));
-                      return (
-                        <td key={d} className={`d ${wide ? "d-on" : "d-off"}${isToday}`}>
-                          <button className={`slot s-${s.key}`} type="button" onClick={open} title={title} aria-label={`${label}, ${kind === "studojo" ? "Studojo" : "personal"} post, ${s.label}`} style={wide ? undefined : { padding: 4, minHeight: 30 }}>
-                            {wide ? <><span className="st"><Icon id={s.icon} />{s.label}{items.length > 1 ? ` +${items.length - 1}` : ""}</span><span className="k">{title || (kind === "studojo" ? "Studojo post" : "Personal post")}</span></> : <span className="mini-dot" style={{ background: "currentColor" }} />}
-                          </button>
-                        </td>
-                      );
-                    });
-                  }
-                  return (
-                    <tr key={f.id}>
-                      <th className="c-who" scope="row"><button className="who-btn" type="button" onClick={() => setDrawer({ mode: "fellow", id: f.id })}><span className={`avatar sm ${avClass(f.name)}`} aria-hidden="true">{initials(f.name)}</span><span><b>{f.name}</b><small>{[f.college, f.field].filter(Boolean).join(" · ") || "No college or field yet"}</small></span></button></th>
-                      <td className="cell"><StatePill f={f} />{nudgedToday(f) ? <span className="nudged"><Icon id="check" sm />Nudged</span> : null}</td>
-                      <td className="cell num"><span className="wk3" title={`${pt} posted of ${dueIn(f, week)} due that week`}><b>{pt}</b><small>/ {dueIn(f, week)}</small><span className="pips" aria-hidden="true">{Array.from({ length: dueIn(f, week) }, (_, k) => <i key={k} className={k < pt ? "on" : ""} />)}</span></span></td>
-                      <td className="cell num">{num(f.standing.impressions)}</td>
-                      <td className="cell muted">{ago(f.standing.lastActivity)}</td>
-                      {days}
-                    </tr>
-                  );
-                }) : <tr><td colSpan={12}><div className="empty"><b>{live.length ? "No fellows match" : "No fellows yet"}</b>{live.length ? "Try a different search or clear a filter." : "Make someone a fellow from the Applicants page, or add one here."}</div></td></tr>}
-              </tbody>
-            </table>
+            <div className="wkcal" style={{ gridTemplateColumns: [0, 1, 2, 3, 4, 5, 6].map((d) => (WIDE.includes(d) ? "minmax(150px, 1fr)" : "64px")).join(" ") }}>
+              {[0, 1, 2, 3, 4, 5, 6].map((d) => {
+                const date = addDays(week, d), on = POST_DAYS.includes(d), isToday = date === today;
+                const all = calItems(date), items = only ? all.filter((it) => it.state === only) : all;
+                return (
+                  <section key={d} className={`wk-day${WIDE.includes(d) ? "" : " off"}${isToday ? " is-today" : ""}`} aria-label={`${DSHORT[d]} ${fmt(date)}`}>
+                    <header className="wk-head"><span className="dd">{DSHORT[d]}</span><span className="dn">{day(date).getUTCDate()}</span>{isToday ? <span className="tdy">Today</span> : null}</header>
+                    {items.length ? (
+                      <ul className="wk-list">
+                        {items.map((it) => (
+                          <li key={it.key}>
+                            <button type="button" className={`chip c-${it.state}`} onClick={it.open} title={`${it.f.name} · ${it.kind === "studojo" ? "Studojo post" : "Personal post"} · ${it.note}${it.title ? `\n${it.title}` : ""}`} aria-label={`${it.f.name}, ${it.kind === "studojo" ? "Studojo" : "personal"} post, ${it.note}`}>
+                              {it.state !== "plain" ? <Icon id={CAL[it.state].icon} sm /> : null}
+                              <span className="nm">{it.f.name}</span>
+                              {it.kind === "studojo" ? <span className="sj" aria-hidden="true">S</span> : null}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : on && !only && date >= today ? <p className="wk-none">Nothing planned</p> : null}
+                  </section>
+                );
+              })}
+            </div>
           </div>
+          <p className="wk-foot"><span className="sj" aria-hidden="true">S</span> Studojo post. Click a name to open the post.</p>
         </section>
 
         <Results D={D} act={act} />
