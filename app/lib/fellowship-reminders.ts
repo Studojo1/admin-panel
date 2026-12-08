@@ -429,14 +429,14 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
     if (willMerge) continue;
     add({ key: `fellow-missed:${ask.reportDate}:${f.id}`, kind: "fellow-missed", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email }, creatorId: f.id, scheduledFor: nextSlot(), meta: { reportDate: ask.reportDate } });
   }
-  // Last week's numbers (8 Dec 2026), the same way as a missed post: due Sunday; from Monday, once a week, the
-  // reminder rides in that day's post email when there is one, otherwise it goes on its own.
+  // Last week's numbers (8 Dec 2026), the same way as a missed post: due Sunday; from Monday, every weekday until they
+  // upload ("daily till they actually submit"), the reminder rides in that day's post email, otherwise it goes on its own.
   if (posting && inWindow(minutes, AT.fellowEmail, LATE.fellowEmail)) {
     const dayEmail = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && (["queued", "sending"].includes(l.status) || WENT(l.status)));
     for (const f of s.fellows) {
       const due = numbersDue(s, f);
-      if (!due || have.has(`numbers:${due.saturday}:${f.id}`) || dayEmail(f.id)) continue;
-      add({ key: `numbers:${due.saturday}:${f.id}`, kind: "numbers-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot(), meta: { saturday: due.saturday } });
+      if (!due || have.has(`numbers:${today}:${f.id}`) || dayEmail(f.id)) continue;
+      add({ key: `numbers:${today}:${f.id}`, kind: "numbers-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot(), meta: { saturday: due.saturday } });
     }
   }
   // Onboarding: one email a day from the day after the onboarding email. A fellow with a 10 am email today gets the
