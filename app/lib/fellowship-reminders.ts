@@ -148,6 +148,11 @@ export interface PostRow {
   /** ready, posted or blocked */
   status: string;
   postUrl: string | null; rewriteBody: string | null; rewriteAt: string | null;
+  kind?: string;
+  /** Days it was missed and moved up the queue (fellowship-queue.ts), oldest first. */
+  missedFrom?: string[];
+  postedAt?: string | null;
+  impressions?: number | null;
 }
 export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string }
 /** An email that went: sent, or written down in Preview as if sent. */
@@ -178,9 +183,11 @@ const isUp = (p: PostRow) => p.status === "posted";
 const counts = (p: PostRow) => p.status !== "blocked";
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
+/** A post was due on `date`: it's due then, or it was missed that day and moved up the queue since. */
+export const wasDueOn = (p: PostRow, date: string) => p.due === date || (p.missedFrom ?? []).includes(date);
 /** Fellows (not friends) with a post due on `date`, each with that day's posts. */
 export function dueOn(s: Snapshot, date: string) {
-  return s.fellows.filter((f) => !f.friend).map((f) => ({ fellow: f, posts: s.posts.filter((p) => p.creatorId === f.id && p.due === date && counts(p)) }))
+  return s.fellows.filter((f) => !f.friend).map((f) => ({ fellow: f, posts: s.posts.filter((p) => p.creatorId === f.id && wasDueOn(p, date) && counts(p)) }))
     .filter((x) => x.posts.length > 0);
 }
 /** Of those, the ones with a post on `date` that isn't up. */
@@ -373,10 +380,10 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   const yesterday = addDays(today, -1);
   if (isPostingDay(yesterday, s.postingDays) && inWindow(minutes, AT.report, LATE.report)) {
     const items = dueOn(s, yesterday);
-    add({ key: `report:${yesterday}`, kind: "daily-report", audience: "team", to: PRANAV, meta: { reportDate: yesterday }, ...(items.length ? { email: composeReport(items, yesterday) } : { skip: `Nobody had a post due ${dayLabel(yesterday)}` }) });
+    add({ key: `report:${yesterday}`, kind: "daily-report", audience: "team", to: PRANAV, meta: { reportDate: yesterday }, ...(items.length ? { email: composeReport(items, yesterday, numbersOverdue(s)) } : { skip: `Nobody had a post due ${dayLabel(yesterday)}` }) });
     // Fellows who have now missed 2 posts: one email to the founder, right after the report.
     const twice = missedTwice(s);
-    add({ key: `missed2:${today}`, kind: "missed-twice", audience: "team", to: PRANAV, meta: { postIds: twice.flatMap((x) => x.posts.map((p) => p.id)), creatorIds: twice.map((x) => x.fellow.id) },
+    add({ key: `missed2:${today}`, kind: "missed-twice", audience: "team", to: PRANAV, meta: { misses: twice.flatMap((x) => x.misses.map((m) => m.key)), creatorIds: twice.map((x) => x.fellow.id) },
       ...(twice.length ? { email: composeMissedTwice(twice) } : { skip: `Nobody has missed ${MISSES_TO_TELL} posts` }) });
   }
 
@@ -463,31 +470,62 @@ export function openAsks(s: Snapshot) {
   }
   return out;
 }
-export const missedPosts = (s: Snapshot, creatorId: number, date: string) => s.posts.filter((p) => p.creatorId === creatorId && p.due === date && counts(p) && !isUp(p));
+export const missedPosts = (s: Snapshot, creatorId: number, date: string) => s.posts.filter((p) => p.creatorId === creatorId && wasDueOn(p, date) && counts(p) && !isUp(p));
 
 /**
- * Fellows (not friends) with MISSES_TO_TELL or more missed posts in the last MISS_WINDOW_DAYS that the founder hasn't
- * been told about yet. A missed post: due before today and still not up. Each email resets the count for the posts in it.
+ * Fellows (not friends, not left out) with MISSES_TO_TELL or more misses in the last MISS_WINDOW_DAYS that the founder
+ * hasn't been told about. A miss: a post's day passed without it going up (it moved up the queue, or it's still
+ * waiting from before the queue). The same post missed on two days is two misses. Each email covers the misses in it.
  */
 export function missedTwice(s: Snapshot) {
   const today = ist(s.now).date, from = addDays(today, -MISS_WINDOW_DAYS);
-  const told = new Set<number>();
-  for (const l of s.log) if (l.kind === "missed-twice" && WENT(l.status) && Array.isArray(l.meta?.postIds)) for (const id of l.meta!.postIds as unknown[]) told.add(Number(id));
-  return s.fellows.filter((f) => !f.friend && !f.skip).map((f) => ({
-    fellow: f,
-    posts: s.posts.filter((p) => p.creatorId === f.id && p.due < today && p.due >= from && counts(p) && !isUp(p) && !told.has(p.id)).sort((a, b) => a.due.localeCompare(b.due)),
-  })).filter((x) => x.posts.length >= MISSES_TO_TELL).sort((a, b) => b.posts.length - a.posts.length || a.fellow.name.localeCompare(b.fellow.name));
+  const told = new Set<string>();
+  const toldPosts = new Map<number, string>(); // emails before 8 Dec named posts, not days: told up to that email's day
+  for (const l of s.log) {
+    if (l.kind !== "missed-twice" || !WENT(l.status)) continue;
+    if (Array.isArray(l.meta?.misses)) for (const k of l.meta!.misses as unknown[]) told.add(String(k));
+    if (Array.isArray(l.meta?.postIds)) for (const id of l.meta!.postIds as unknown[]) toldPosts.set(Number(id), ist(new Date(l.sentAt ?? l.createdAt)).date);
+  }
+  const missesOf = (f: FellowRow) => {
+    const out: { post: PostRow; day: string; key: string }[] = [];
+    for (const p of s.posts) {
+      if (p.creatorId !== f.id || !counts(p)) continue;
+      const ds = new Set(p.missedFrom ?? []);
+      if (p.due < today && !isUp(p)) ds.add(p.due);
+      for (const d of ds) {
+        const key = `${p.id}:${d}`;
+        const legacy = toldPosts.get(p.id);
+        if (d < from || d >= today || told.has(key) || (legacy && d <= legacy)) continue;
+        out.push({ post: p, day: d, key });
+      }
+    }
+    return out.sort((a, b) => a.day.localeCompare(b.day) || a.post.id - b.post.id);
+  };
+  return s.fellows.filter((f) => !f.friend && !f.skip).map((f) => ({ fellow: f, misses: missesOf(f) }))
+    .filter((x) => x.misses.length >= MISSES_TO_TELL).sort((a, b) => b.misses.length - a.misses.length || a.fellow.name.localeCompare(b.fellow.name));
 }
 export function composeMissedTwice(items: ReturnType<typeof missedTwice>): Email {
-  const subject = items.length === 1 ? `${items[0].fellow.name} has missed ${items[0].posts.length} posts` : `${items.length} fellows have missed ${MISSES_TO_TELL} or more posts`;
-  const lines = [`${items.length === 1 ? "This fellow has" : "These fellows have"} missed ${MISSES_TO_TELL} or more posts in the last ${MISS_WINDOW_DAYS} days (posts still not up on LinkedIn):`, ""];
+  const subject = items.length === 1 ? `${items[0].fellow.name} has missed ${items[0].misses.length} posts` : `${items.length} fellows have missed ${MISSES_TO_TELL} or more posts`;
+  const lines = [`${items.length === 1 ? "This fellow has" : "These fellows have"} missed ${MISSES_TO_TELL} or more posts in the last ${MISS_WINDOW_DAYS} days. Missed posts move up their queue, so nothing is lost:`, ""];
   for (const x of items) {
     const url = pageUrl(x.fellow);
-    lines.push(`${x.fellow.name}: ${plural(x.posts.length, "missed post")}`, ...x.posts.map((p) => `- ${dayLabel(p.due)}: "${p.title}"`),
+    lines.push(`${x.fellow.name}: ${plural(x.misses.length, "missed post")}`, ...x.misses.map((m) => `- ${dayLabel(m.day)}: "${m.post.title}"`),
       `WhatsApp: ${x.fellow.whatsapp || "none on file"}${x.fellow.email ? ` | Email: ${x.fellow.email}` : ""}`, ...(url ? [url] : []), "");
   }
   lines.push(`You'll hear about a fellow again after ${MISSES_TO_TELL} more missed posts.`);
   return { subject, text: lines.join("\n").trim() };
+}
+
+/**
+ * Posts whose numbers are overdue: the fellow page asks for a post's numbers 7 days after it went up (typed in,
+ * or from Sunday's LinkedIn file). Posts that went up in the last 21 days, fellows only.
+ */
+export function numbersOverdue(s: Snapshot) {
+  const today = ist(s.now).date;
+  return s.fellows.filter((f) => !f.friend).map((f) => ({
+    fellow: f,
+    posts: s.posts.filter((p) => p.creatorId === f.id && isUp(p) && p.postedAt && p.impressions == null && addDays(ist(new Date(p.postedAt)).date, 7) < today),
+  })).filter((x) => x.posts.length).sort((a, b) => b.posts.length - a.posts.length || a.fellow.name.localeCompare(b.fellow.name));
 }
 
 /**
@@ -500,13 +538,19 @@ export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed",
   const today = ist(s.now).date;
   const todays = kind === "fellow-day" ? missedPosts(s, f.id, today) : [];
   const days = kind === "fellow-missed" ? (reportDate ? [reportDate] : []) : openAsks(s).filter((a) => a.creatorId === f.id).map((a) => a.reportDate);
-  const missed = days.flatMap((d) => missedPosts(s, f.id, d).map((p) => ({ day: d, post: p })));
+  const missedAll = days.flatMap((d) => missedPosts(s, f.id, d).map((p) => ({ day: d, post: p })));
+  // A missed post that moved up to today is today's post: it's named once, as today's.
+  const missed = missedAll.filter((m) => !todays.some((t) => t.id === m.post.id));
   if (!todays.length && !missed.length) return null;
   const url = pageUrl(f);
   const first = firstName(f.name);
   const lines: string[] = [`Hi ${first},`, ""];
   if (todays.length) {
     lines.push(todays.length === 1 ? `Your post for today, "${todays[0].title}", is ready on your fellowship page.` : `Your ${todays.length} posts for today are ready on your fellowship page: ${todays.map((p) => `"${p.title}"`).join(" and ")}.`);
+    const moved = todays.filter((p) => (p.missedFrom ?? []).length);
+    const was = (d: string) => (d >= addDays(today, -6) ? DOWL[dowOf(d)] : dayLabel(d));
+    if (moved.length) lines.push("", moved.length === 1 && todays.length === 1 ? `It was planned for ${was(moved[0].missedFrom![0])} and moved to today, since it wasn't up yet.`
+      : `${moved.map((p) => `"${p.title}"`).join(" and ")} ${moved.length === 1 ? "was" : "were"} planned for an earlier day and moved to today, since ${moved.length === 1 ? "it wasn't" : "they weren't"} up yet.`);
     if (missed.length) lines.push("", `Your post for ${missed.map((m) => DOWL[dowOf(m.day)]).filter((v, i, a) => a.indexOf(v) === i).join(" and ")}, ${missed.map((m) => `"${m.post.title}"`).join(" and ")}, isn't up yet either. Please post it today as well.`);
   } else {
     lines.push(`Your post for ${missed.map((m) => DOWL[dowOf(m.day)]).filter((v, i, a) => a.indexOf(v) === i).join(" and ")}, ${missed.map((m) => `"${m.post.title}"`).join(" and ")}, isn't up on LinkedIn yet. It's still on your fellowship page.`);
@@ -520,7 +564,7 @@ export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed",
   if (refilling) lines.push("", `One more thing: we're running out of stories for your next posts. ${REFILL_LINE}`);
   lines.push("", "Team Studojo");
   const subject = todays.length ? (todays.length === 1 ? "Your post for today" : "Your posts for today") : (missed.length === 1 ? `Your post for ${DOWL[dowOf(missed[0].day)]} isn't up yet` : "Your posts that aren't up yet");
-  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missed.map((m) => m.day))] : [], onboard, refill: refilling };
+  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missedAll.map((m) => m.day))] : [], onboard, refill: refilling };
 }
 
 // ---------------------------------------------------------------- the team's emails
@@ -595,13 +639,14 @@ export function composeGroupMessage(monday: string): Email {
   };
 }
 export const REPORT_SUBJECT = "Posting report";
-export function composeReport(items: ReturnType<typeof dueOn>, date: string): Email {
+export function composeReport(items: ReturnType<typeof dueOn>, date: string, numbers: ReturnType<typeof numbersOverdue> = []): Email {
   const up = items.filter((x) => x.posts.every(isUp));
   const down = items.filter((x) => !x.posts.every(isUp));
   const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`, ""];
   if (down.length) lines.push("Not posted:", ...down.map((x) => `- ${x.fellow.name}: "${x.posts.filter((p) => !isUp(p)).map((p) => p.title).join('", "')}"`), "");
   if (up.length) lines.push("Posted:", ...up.map((x) => `- ${x.fellow.name}${x.posts[0].postUrl ? `: ${x.posts[0].postUrl}` : ""}`), "");
-  if (down.length) lines.push(`The ${plural(down.length, "fellow")} who didn't post get a reminder email at 10 am today, inside their email for today's post when they have one. Reply "send reminder" to send them now instead.`);
+  if (down.length) lines.push(`The ${plural(down.length, "fellow")} who didn't post get a reminder email at 10 am today, inside their email for today's post when they have one. Reply "send reminder" to send them now instead.`, "");
+  if (numbers.length) lines.push("Numbers not in yet (asked for 7 days after a post goes up):", ...numbers.map((x) => `- ${x.fellow.name}: ${plural(x.posts.length, "post")}`));
   return { subject: `${REPORT_SUBJECT}: ${dayLabel(date)}`, text: lines.join("\n").trim() };
 }
 export const WHATSAPP_MESSAGE = "Hi! Today's post isn't up on LinkedIn yet. It's ready on your fellowship page. Once it's up, please paste the post's link on your page. Team Studojo";

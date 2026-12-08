@@ -114,6 +114,21 @@ export async function setMode(mode: unknown, by: string) {
 }
 
 // ---------------------------------------------------------------- what a tick sees
+/**
+ * The days a post was missed, from the moves the queue wrote down (fellowship-queue.ts): a move "missed", or an
+ * older one with no reason whose day had already passed. Moves made for other reasons (a fellow's week off) aren't misses.
+ */
+function missedFrom(moved: unknown): string[] {
+  if (!Array.isArray(moved)) return [];
+  const out: string[] = [];
+  for (const m of moved as { from?: unknown; at?: unknown; why?: unknown }[]) {
+    const from = typeof m?.from === "string" ? m.from : "";
+    const at = typeof m?.at === "string" ? Date.parse(m.at) : NaN;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) continue;
+    if (m.why === "missed" || (m.why == null && Number.isFinite(at) && from < R.ist(new Date(at)).date)) out.push(from);
+  }
+  return [...new Set(out)];
+}
 export async function loadSnapshot(now = new Date(), team?: R.Team | null, mode?: R.Mode): Promise<R.Snapshot> {
   await ensureReminderTables();
   const st0 = team === undefined || mode === undefined ? await settings() : null;
@@ -137,12 +152,15 @@ export async function loadSnapshot(now = new Date(), team?: R.Team | null, mode?
     onboardingMailAt: iso(r.onboarding_mail_at), talkedAt: iso(r.talked_at), lastStoryAt: iso(r.last_story_at), lastWrittenAt: iso(r.last_written_at),
   }));
   const posts: R.PostRow[] = (await rows(sql`
-    SELECT p.id, p.creator_id, p.title, to_char(p.due_date, 'YYYY-MM-DD') AS due, p.status, p.post_url, p.rewrite_body, p.rewrite_at
+    SELECT p.id, p.creator_id, p.title, p.kind, to_char(p.due_date, 'YYYY-MM-DD') AS due, p.status, p.post_url, p.rewrite_body, p.rewrite_at,
+      p.posted_at, p.impressions, p.review->'moved' AS moved
     FROM ugc_creator_posts p JOIN ugc_creators c ON c.id = p.creator_id
-    WHERE c.status = 'active' AND ((p.due_date BETWEEN ${from}::date AND ${to}::date) OR p.rewrite_body IS NOT NULL)
+    WHERE c.status = 'active' AND ((p.due_date BETWEEN ${from}::date AND ${to}::date) OR (p.planned_due BETWEEN ${from}::date AND ${to}::date)
+      OR p.rewrite_body IS NOT NULL OR (p.status = 'posted' AND p.posted_at > now() - interval '21 days'))
   `)).map((r) => ({
     id: Number(r.id), creatorId: Number(r.creator_id), title: String(r.title ?? ""), due: String(r.due), status: String(r.status),
     postUrl: str(r.post_url), rewriteBody: str(r.rewrite_body), rewriteAt: iso(r.rewrite_at),
+    kind: str(r.kind) ?? "personal", postedAt: iso(r.posted_at), impressions: r.impressions == null ? null : Number(r.impressions), missedFrom: missedFrom(r.moved),
   }));
   const drafts: R.DraftRow[] = (await rows(sql`
     SELECT d.id, d.creator_id, d.title, to_char(d.due_date, 'YYYY-MM-DD') AS due, d.status
