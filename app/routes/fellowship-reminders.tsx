@@ -26,6 +26,7 @@ interface View {
   now: string; today: string; mode: Mode; testTo: string; startAt: string | null; updatedBy: string | null; updatedAt: string | null;
   health: { lastTickAt: string | null; lastInboxAt: string | null; lastInboxError: string | null; sending: boolean; sender: string; inbox: boolean; infoInbox: boolean; team: boolean };
   counts: { active: number };
+  skipped: string[];
   log: LogRow[];
 }
 
@@ -170,6 +171,7 @@ function Switch({ V, setV }: { V: View; setV: (v: View) => void }) {
         <li className={H.lastInboxError ? "bad" : H.inbox ? "ok" : "bad"}>
           {H.lastInboxError ? `Reading your replies failed: ${H.lastInboxError}` : H.inbox ? `Replies are read from studojo@gmail.com${H.infoInbox ? " and info@studojo.com" : " (not yet from info@studojo.com: its app password isn't set)"}${H.lastInboxAt ? `, last checked ${ago(H.lastInboxAt, V.now)}` : ""}` : "The studojo@gmail.com password isn't set, so replies can't be read"}
         </li>
+        {V.skipped.length ? <li className="ok">Left out of reminders on your request: {V.skipped.join(", ")}</li> : null}
       </ul>
     </section>
   );
