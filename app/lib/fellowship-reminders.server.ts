@@ -466,10 +466,10 @@ async function sendNextFellow(st: Settings, now: Date) {
   const r = await deliver(st, to, c.email, R.INBOX);
   if (r.ok) {
     await db.execute(sql`UPDATE fellowship_reminder_log SET status = ${statusOf(r)}, sent_to = ${r.sentTo}, sent_at = ${new Date()}, subject = ${c.email.subject}, body = ${c.email.text}, error = NULL WHERE id = ${id}`);
-    // Last week's numbers rode in this email: that week's reminder is done (the line keeps coming until they upload).
+    // Last week's numbers rode in this email: today's numbers reminder is done (tomorrow's comes again until they upload).
     if (c.numbers) {
       await db.execute(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, status, mode, error, meta, sent_at)
-        VALUES (${keyFor(st.mode, `numbers:${c.numbers}:${next.creator_id}`)}, 'numbers-nudge', 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"In today's post email"}, ${JSON.stringify({ saturday: c.numbers })}::jsonb, ${new Date()})
+        VALUES (${keyFor(st.mode, `numbers:${today}:${next.creator_id}`)}, 'numbers-nudge', 'fellows', ${to.name}, ${to.email}, ${Number(next.creator_id)}, 'merged', ${st.mode}, ${"In today's post email"}, ${JSON.stringify({ saturday: c.numbers })}::jsonb, ${new Date()})
         ON CONFLICT (key) DO NOTHING`);
     }
     if (kind === "fellow-day" && (c.onboard || c.refill)) {
