@@ -11,20 +11,20 @@
 // Runs every 30 minutes, on one pod at a time (a Postgres advisory lock held for the run's transaction).
 //
 // Drafts move from the start: a draft past its day can't be approved (the calendar refuses a past date and
-// "Approve all" skips it), so it sat in "To review" for good (the founder, 30 Nov). Posts move once the fellow
-// page counts a moved post toward its first week (frontend #443); until then MOVE_POSTS stays off.
+// "Approve all" skips it), so it sat in "To review" for good (the founder, 30 Nov). Since 9 Dec 2026 posts move
+// too, as one queue with the drafts (fellowship-queue.ts): missed ones move up, Studojo posts first each week.
 import db from "./db.server";
 import { sql } from "drizzle-orm";
 import { ensureCreatorTables } from "./ugc-creators.server";
+import { planQueue, type QueueItem, type QueueMove } from "./fellowship-queue";
 
 const LOCK_KEY = 7402911;
 const EVERY_MS = 30 * 60_000;
 const DAY_MS = 86_400_000;
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const DEFAULT_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"];
-/** Turn on when frontend #443 is live. FELLOWSHIP_ROLL_POSTS=on turns it on without a code change (tests). */
-const MOVE_POSTS = false;
-const movePosts = () => MOVE_POSTS || process.env.FELLOWSHIP_ROLL_POSTS === "on";
+/** On since 8 Dec 2026 (frontend #453 counts a moved post toward its first week); it starts at QUEUE_FROM. */
+const MOVE_POSTS = true;
 
 /** Today in India as "YYYY-MM-DD". */
 export const istDay = (now: Date = new Date()) => new Date(now.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10);
@@ -50,13 +50,18 @@ type Row = Record<string, unknown>;
 const rowsOf = (r: { rows: unknown[] }) => r.rows as Row[];
 const day = (v: unknown) => (v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? "").slice(0, 10));
 
+/** The queue starts at midnight on 9 Dec 2026, so nothing moves under a fellow mid-day (the 10 am emails had gone). */
+export const QUEUE_FROM = "2026-12-09T00:00:00+05:30";
+const queueOn = (now: Date) => (MOVE_POSTS || process.env.FELLOWSHIP_ROLL_POSTS === "on") && now.getTime() >= Date.parse(QUEUE_FROM);
+
 /**
- * Moves every missed post and overdue draft of active fellows to their next free posting days. Returns what
- * moved; does nothing (and returns zeros) when another pod is already doing it.
+ * Lines up every active fellow's queue (above). Before QUEUE_FROM only overdue drafts move, as before. Returns
+ * what moved; does nothing (and returns zeros) when another pod is already doing it.
  */
 export async function rollMissed(now: Date = new Date()): Promise<{ posts: number; drafts: number }> {
   await ensureCreatorTables();
   const today = istDay(now);
+  const queue = queueOn(now);
   return db.transaction(async (tx) => {
     const got = rowsOf(await tx.execute(sql`SELECT pg_try_advisory_xact_lock(${LOCK_KEY}) AS ok`))[0];
     if (!got?.ok) return { posts: 0, drafts: 0 };
@@ -66,7 +71,7 @@ export async function rollMissed(now: Date = new Date()): Promise<{ posts: numbe
     const fellows = rowsOf(await tx.execute(sql`
       SELECT DISTINCT c.id FROM ugc_creators c
       WHERE c.status = 'active' AND (
-        (${movePosts()}::boolean AND EXISTS (SELECT 1 FROM ugc_creator_posts p WHERE p.creator_id = c.id AND p.status = 'ready' AND p.due_date < ${today}::date))
+        (${queue}::boolean AND EXISTS (SELECT 1 FROM ugc_creator_posts p WHERE p.creator_id = c.id AND p.status = 'ready'))
         OR EXISTS (SELECT 1 FROM ugc_creator_drafts d WHERE d.creator_id = c.id AND d.due_date < ${today}::date)
       )
       ORDER BY c.id
@@ -78,39 +83,43 @@ export async function rollMissed(now: Date = new Date()): Promise<{ posts: numbe
       // The same lock the calendar takes before changing a fellow's posts.
       const live = rowsOf(await tx.execute(sql`SELECT status FROM ugc_creators WHERE id = ${id} FOR UPDATE`))[0];
       if (live?.status !== "active") continue;
-      const taken = new Set<string>([
-        ...rowsOf(await tx.execute(sql`
-          SELECT due_date FROM ugc_creator_posts WHERE creator_id = ${id} AND status <> 'blocked' AND due_date >= ${today}::date
-        `)).map((r) => day(r.due_date)),
-        ...rowsOf(await tx.execute(sql`SELECT due_date FROM ugc_creator_drafts WHERE creator_id = ${id} AND due_date >= ${today}::date`)).map((r) =>
-          day(r.due_date),
-        ),
-      ]);
-      const missed = [
-        ...(movePosts()
-          ? rowsOf(await tx.execute(sql`
-              SELECT id, due_date, 'post' AS what FROM ugc_creator_posts
-              WHERE creator_id = ${id} AND status = 'ready' AND due_date < ${today}::date
-            `))
-          : []),
-        ...rowsOf(await tx.execute(sql`
-          SELECT id, due_date, 'draft' AS what FROM ugc_creator_drafts WHERE creator_id = ${id} AND due_date < ${today}::date
-        `)),
-      ].sort((a, b) => day(a.due_date).localeCompare(day(b.due_date)) || (a.what === b.what ? Number(a.id) - Number(b.id) : a.what === "post" ? -1 : 1));
-      const to = nextFreeDays(today, postingDays, taken, missed.length);
-      for (let i = 0; i < missed.length && i < to.length; i++) {
-        const m = missed[i];
-        const move = { from: day(m.due_date), to: to[i], at: now.toISOString() };
+      let moves: QueueMove[];
+      if (queue) {
+        const taken = new Set(rowsOf(await tx.execute(sql`
+          SELECT due_date FROM ugc_creator_posts WHERE creator_id = ${id} AND status = 'posted' AND due_date >= ${today}::date
+        `)).map((r) => day(r.due_date)));
+        const items: QueueItem[] = [
+          ...rowsOf(await tx.execute(sql`SELECT id, kind, due_date FROM ugc_creator_posts WHERE creator_id = ${id} AND status = 'ready'`))
+            .map((r) => ({ id: Number(r.id), what: "post" as const, kind: String(r.kind ?? "personal"), due: day(r.due_date) })),
+          ...rowsOf(await tx.execute(sql`SELECT id, kind, due_date FROM ugc_creator_drafts WHERE creator_id = ${id}`))
+            .map((r) => ({ id: Number(r.id), what: "draft" as const, kind: String(r.kind ?? "personal"), due: day(r.due_date) })),
+        ];
+        moves = planQueue(items, today, postingDays, taken);
+      } else {
+        // Before the queue: overdue drafts to the next free posting days, as before.
+        const taken = new Set<string>([
+          ...rowsOf(await tx.execute(sql`
+            SELECT due_date FROM ugc_creator_posts WHERE creator_id = ${id} AND status <> 'blocked' AND due_date >= ${today}::date
+          `)).map((r) => day(r.due_date)),
+          ...rowsOf(await tx.execute(sql`SELECT due_date FROM ugc_creator_drafts WHERE creator_id = ${id} AND due_date >= ${today}::date`)).map((r) => day(r.due_date)),
+        ]);
+        const missed = rowsOf(await tx.execute(sql`SELECT id, due_date FROM ugc_creator_drafts WHERE creator_id = ${id} AND due_date < ${today}::date`))
+          .sort((a, b) => day(a.due_date).localeCompare(day(b.due_date)) || Number(a.id) - Number(b.id));
+        const to = nextFreeDays(today, postingDays, taken, missed.length);
+        moves = missed.slice(0, to.length).map((m, i) => ({ id: Number(m.id), what: "draft" as const, from: day(m.due_date), to: to[i], why: "missed" as const }));
+      }
+      for (const m of moves) {
         if (m.what === "post") {
+          const move = { from: m.from, to: m.to, at: now.toISOString(), why: m.why };
           await tx.execute(sql`
             UPDATE ugc_creator_posts
-            SET planned_due = COALESCE(planned_due, due_date), due_date = ${to[i]}::date, updated_at = NOW(),
+            SET planned_due = COALESCE(planned_due, due_date), due_date = ${m.to}::date, updated_at = NOW(),
                 review = jsonb_set(COALESCE(review, '{}'::jsonb), '{moved}', COALESCE(review->'moved', '[]'::jsonb) || ${JSON.stringify([move])}::jsonb)
-            WHERE id = ${Number(m.id)} AND status = 'ready'
+            WHERE id = ${m.id} AND status = 'ready'
           `);
           posts++;
         } else {
-          await tx.execute(sql`UPDATE ugc_creator_drafts SET due_date = ${to[i]}::date, updated_at = NOW() WHERE id = ${Number(m.id)}`);
+          await tx.execute(sql`UPDATE ugc_creator_drafts SET due_date = ${m.to}::date, updated_at = NOW() WHERE id = ${m.id}`);
           drafts++;
         }
       }
