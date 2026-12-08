@@ -57,6 +57,8 @@ export function ensureReminderTables() {
     await db.execute(sql`ALTER TABLE fellowship_reminder_settings ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ`);
     // Fellows left out of reminders on the founder's request (8 Dec 2026), by ugc_creators id.
     await db.execute(sql`ALTER TABLE fellowship_reminder_settings ADD COLUMN IF NOT EXISTS skip_ids INTEGER[] NOT NULL DEFAULT '{}'`);
+    // Fellows left out only until a day (inclusive, India time), by ugc_creators id: {"12": "2026-12-13"}.
+    await db.execute(sql`ALTER TABLE fellowship_reminder_settings ADD COLUMN IF NOT EXISTS skip_until JSONB NOT NULL DEFAULT '{}'`);
     await db.execute(sql`
       CREATE TABLE IF NOT EXISTS fellowship_reminder_log (
         id SERIAL PRIMARY KEY,
@@ -123,13 +125,15 @@ export async function loadSnapshot(now = new Date(), team?: R.Team | null, mode?
   const fellows: R.FellowRow[] = (await rows(sql`
     SELECT c.id, c.full_name, c.email, c.whatsapp, c.slug, c.friend, c.plan, c.onboarding_mail_at,
       c.id = ANY(COALESCE((SELECT skip_ids FROM fellowship_reminder_settings WHERE id = 1), '{}')) AS skip,
+      (SELECT skip_until ->> c.id::text FROM fellowship_reminder_settings WHERE id = 1) AS skip_until,
       (SELECT min(s.created_at) FROM ugc_creator_stories s WHERE s.creator_id = c.id) AS talked_at,
       (SELECT max(s.created_at) FROM ugc_creator_stories s WHERE s.creator_id = c.id) AS last_story_at,
       GREATEST((SELECT max(p.created_at) FROM ugc_creator_posts p WHERE p.creator_id = c.id), (SELECT max(d.created_at) FROM ugc_creator_drafts d WHERE d.creator_id = c.id)) AS last_written_at
     FROM ugc_creators c WHERE c.status = 'active' ORDER BY c.full_name
   `)).map((r) => ({
     id: Number(r.id), name: String(r.full_name ?? "").trim(), email: str(r.email)?.trim() || null, whatsapp: str(r.whatsapp), slug: str(r.slug),
-    friend: r.friend === true || r.friend === "t" || r.friend === "true", skip: r.skip === true || r.skip === "t" || r.skip === "true", postsPerWeek: planOf(r.plan)?.postsPerWeek ?? rules.postsPerWeek,
+    friend: r.friend === true || r.friend === "t" || r.friend === "true", skip: r.skip === true || r.skip === "t" || r.skip === "true" || (/^\d{4}-\d{2}-\d{2}$/.test(String(r.skip_until ?? "")) && String(r.skip_until) >= today),
+    skipUntil: /^\d{4}-\d{2}-\d{2}$/.test(String(r.skip_until ?? "")) && String(r.skip_until) >= today ? String(r.skip_until) : null, postsPerWeek: planOf(r.plan)?.postsPerWeek ?? rules.postsPerWeek,
     onboardingMailAt: iso(r.onboarding_mail_at), talkedAt: iso(r.talked_at), lastStoryAt: iso(r.last_story_at), lastWrittenAt: iso(r.last_written_at),
   }));
   const posts: R.PostRow[] = (await rows(sql`
