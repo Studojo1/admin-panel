@@ -52,7 +52,7 @@ interface Standing {
 interface Fellow {
   id: number; name: string; first: string; slug: string | null; link: string | null; college: string | null; field: string | null; cohort: string | null;
   status: string; email: string | null; whatsapp: string | null; linkedin: string | null; joined: string; connectionsAtJoin: number | null; connections: number | null;
-  learnings: string; teamNotes: string; nudgedAt: string | null; internAt: string | null; referredAt: string | null; stories: number; earlierPosts: number; standing: Standing; posts: Post[]; drafts: Draft[];
+  learnings: string; teamNotes: string; nudgedAt: string | null; internAt: string | null; referredAt: string | null; programme: string | null; stories: number; earlierPosts: number; standing: Standing; posts: Post[]; drafts: Draft[];
   /** Their own weekly plan (posts a week, and how many are Studojo posts), or null for the programme's rule. */
   plan: { postsPerWeek: number; studojoPerWeek: number } | null;
   /** A friend of the team, not a fellow: personal posts only, no reminders, not in the programme's numbers. */
@@ -924,7 +924,7 @@ function FellowView({ f, D, act, creatorApi, setDrawer, nudge, copyPlan, toast }
         <CloseBtn onClick={() => setDrawer(null)} /></div>
       <div className="sheet-body">
         <div className="prof"><span className={`avatar lg ${avClass(f.name)}`} aria-hidden="true">{initials(f.name)}</span>
-          <div><h2 id="sheet-title">{f.name}</h2><p>{[f.college, f.field, f.cohort ? `Cohort ${f.cohort}` : null].filter(Boolean).join(" · ")}</p><p>Joined {f.joined ? fmt(f.joined) : "–"} · Last active {ago(s.lastActivity).toLowerCase()}</p><StatePill f={f} /><FriendBadge f={f} />{f.internAt ? <span className="pill pill-new" style={{ marginLeft: 6 }}>Growth intern since {fmt(istDay(f.internAt))}</span> : null}{f.referredAt ? <span className="pill pill-new" style={{ marginLeft: 6 }}>Referred {fmt(istDay(f.referredAt))}</span> : null}</div></div>
+          <div><h2 id="sheet-title">{f.name}</h2><p>{[f.college, f.field, f.cohort ? `Cohort ${f.cohort}` : null].filter(Boolean).join(" · ")}</p><p>Joined {f.joined ? fmt(f.joined) : "–"} · Last active {ago(s.lastActivity).toLowerCase()}</p><StatePill f={f} /><FriendBadge f={f} />{f.programme ? <span className="pill pill-new" style={{ marginLeft: 6 }}>{f.programme}</span> : null}{f.internAt ? <span className="pill pill-new" style={{ marginLeft: 6 }}>Growth intern since {fmt(istDay(f.internAt))}</span> : null}{f.referredAt ? <span className="pill pill-new" style={{ marginLeft: 6 }}>Referred {fmt(istDay(f.referredAt))}</span> : null}</div></div>
         <div className="actions">
           {f.status === "paused" ? <button className="btn btn-primary" type="button" onClick={() => creatorApi("/api/ugc-creators", { intent: "set-status", id: f.id, status: "active" }, `${f.first} is back on the calendar.`)}><Icon id="play" />Resume</button> : null}
           {f.drafts.some((d) => d.status === "review") ? <button className="btn btn-primary" type="button" onClick={() => setDrawer({ mode: "review", id: f.id })}><Icon id="pen" />Review {plural(f.drafts.filter((d) => d.status === "review").length, "draft")}</button> : null}
