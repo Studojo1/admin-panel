@@ -31,7 +31,8 @@ export type Audience = "team" | "fellows";
 export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
-  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply" | "missed-twice";
+  | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply" | "missed-twice"
+  | "numbers-nudge" | "numbers-twice";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -142,6 +143,8 @@ export interface FellowRow {
   lastStoryAt: string | null;
   /** When the team last wrote a post or draft for them, or null. */
   lastWrittenAt: string | null;
+  /** Days (India time) their LinkedIn analytics file came in, the last 45 days. */
+  uploads?: string[];
 }
 export interface PostRow {
   id: number; creatorId: number; title: string; due: string;
@@ -157,7 +160,7 @@ export interface PostRow {
 export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string }
 /** An email that went: sent, or written down in Preview as if sent. */
 export const WENT = (status: string) => status === "sent" || status === "preview";
-const FELLOW_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge"];
+const FELLOW_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge", "numbers-nudge"];
 export interface LogRow {
   key: string; kind: Kind; status: string; creatorId: number | null;
   scheduledFor: string | null; sentAt: string | null; createdAt: string; meta: Record<string, unknown> | null;
@@ -387,6 +390,13 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
       ...(twice.length ? { email: composeMissedTwice(twice) } : { skip: `Nobody has missed ${MISSES_TO_TELL} posts` }) });
   }
 
+  // Monday 9 am: fellows who have missed their numbers 2 weeks (not yet told), to the founder.
+  if (dow === 1 && inWindow(minutes, AT.report, LATE.report)) {
+    const twice = numbersTwice(s);
+    add({ key: `numbers2:${today}`, kind: "numbers-twice", audience: "team", to: PRANAV, meta: { misses: twice.flatMap((x) => x.weeks.map((w) => `${x.fellow.id}:${w}`)), creatorIds: twice.map((x) => x.fellow.id) },
+      ...(twice.length ? { email: composeNumbersTwice(twice) } : { skip: `Nobody has missed their numbers ${MISSES_TO_TELL} weeks` }) });
+  }
+
   const posting = isPostingDay(today, s.postingDays);
   if (posting && inWindow(minutes, AT.whatsapp, LATE.whatsapp)) {
     const items = notPostedOn(s, today).filter((x) => !x.fellow.skip);
@@ -418,6 +428,16 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
     const willMerge = queuedToday(f.id) || (posting && minutes < AT.fellowEmail && notPostedOn(s, today).some((x) => x.fellow.id === f.id));
     if (willMerge) continue;
     add({ key: `fellow-missed:${ask.reportDate}:${f.id}`, kind: "fellow-missed", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email }, creatorId: f.id, scheduledFor: nextSlot(), meta: { reportDate: ask.reportDate } });
+  }
+  // Last week's numbers (8 Dec 2026), the same way as a missed post: due Sunday; from Monday, once a week, the
+  // reminder rides in that day's post email when there is one, otherwise it goes on its own.
+  if (posting && inWindow(minutes, AT.fellowEmail, LATE.fellowEmail)) {
+    const dayEmail = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && (["queued", "sending"].includes(l.status) || WENT(l.status)));
+    for (const f of s.fellows) {
+      const due = numbersDue(s, f);
+      if (!due || have.has(`numbers:${due.saturday}:${f.id}`) || dayEmail(f.id)) continue;
+      add({ key: `numbers:${due.saturday}:${f.id}`, kind: "numbers-nudge", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email! }, creatorId: f.id, scheduledFor: nextSlot(), meta: { saturday: due.saturday } });
+    }
   }
   // Onboarding: one email a day from the day after the onboarding email. A fellow with a 10 am email today gets the
   // line in that email instead (still one email that day); if theirs was skipped because they posted, this goes.
@@ -532,7 +552,7 @@ export function numbersOverdue(s: Snapshot) {
  * A fellow email as it goes out: today's posts still not up, plus any day the founder asked to be reminded of.
  * Null when there is nothing left to remind them of (they posted in the meantime).
  */
-export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[]; onboard: boolean; refill: boolean } | null {
+export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[]; onboard: boolean; refill: boolean; numbers: string | null } | null {
   const f = s.fellows.find((x) => x.id === creatorId);
   if (!f || f.friend || f.skip) return null;
   const today = ist(s.now).date;
@@ -562,9 +582,72 @@ export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed",
   if (onboard) lines.push("", `One more thing: you haven't started talking to your fellowship page yet. ${TALK_LINE}`);
   const refilling = kind === "fellow-day" && !onboard && refill(s, f).active;
   if (refilling) lines.push("", `One more thing: we're running out of stories for your next posts. ${REFILL_LINE}`);
+  // Last week's numbers not in yet: the line rides in every post email until they upload (8 Dec 2026).
+  const nums = numbersDue(s, f);
+  if (nums) lines.push("", `Also: your LinkedIn numbers for ${weekLabel(nums.saturday)} aren't on your page yet. They were due on Sunday. Upload the file in the Numbers tab: ${numbersUrl(f) ?? "on your fellowship page"}`);
   lines.push("", "Team Studojo");
   const subject = todays.length ? (todays.length === 1 ? "Your post for today" : "Your posts for today") : (missed.length === 1 ? `Your post for ${DOWL[dowOf(missed[0].day)]} isn't up yet` : "Your posts that aren't up yet");
-  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missedAll.map((m) => m.day))] : [], onboard, refill: refilling };
+  return { email: { subject, text: lines.join("\n") }, merged: kind === "fellow-day" ? [...new Set(missedAll.map((m) => m.day))] : [], onboard, refill: refilling, numbers: nums?.saturday ?? null };
+}
+
+// ---------------------------------------------------------------- last week's numbers (8 Dec 2026)
+// The founder: fellows upload their numbers (LinkedIn's analytics file, on their page's Numbers tab) at the end of
+// each week, by Sunday. The page asks for the 7 days to Saturday, from that Saturday, if they posted that week, and
+// counts it done once a file comes in on or after that Saturday. These emails use the same rule.
+/** The Saturday that ends the last finished week (Sunday to Saturday) before `date`. */
+export const lastSaturday = (date: string) => addDays(date, -((dowOf(date) + 1) % 7 || 7));
+export const weekLabel = (saturday: string) => `${dayLabel(addDays(saturday, -6))} to ${dayLabel(saturday)}`;
+export const numbersUrl = (f: { slug: string | null }) => (f.slug ? `${PAGE_BASE}${f.slug}/numbers` : null);
+const postedIn = (s: Snapshot, f: FellowRow, from: string, to: string) =>
+  s.posts.filter((p) => p.creatorId === f.id && isUp(p) && p.postedAt && ist(new Date(p.postedAt)).date >= from && ist(new Date(p.postedAt)).date <= to).length;
+/**
+ * Whether a fellow's numbers for last week are overdue: Monday to Friday, after Sunday's deadline, if they posted
+ * that week and no file came in since its Saturday. Never for friends, fellows left out, or anyone without an email.
+ */
+export function numbersDue(s: Snapshot, f: FellowRow): { saturday: string } | null {
+  const { date: today, dow } = ist(s.now);
+  if (dow === 0 || dow === 6 || f.friend || f.skip || !f.email) return null;
+  const saturday = lastSaturday(today);
+  if (!postedIn(s, f, addDays(saturday, -6), saturday)) return null;
+  if ((f.uploads ?? []).some((d) => d >= saturday)) return null;
+  return { saturday };
+}
+export const NUMBERS_SUBJECT = "Upload last week's LinkedIn numbers";
+/** The reminder on its own, for a day with no post email. Null once they've uploaded. */
+export function composeNumbers(s: Snapshot, creatorId: number): Email | null {
+  const f = s.fellows.find((x) => x.id === creatorId);
+  if (!f) return null;
+  const due = numbersDue(s, f);
+  if (!due) return null;
+  const url = numbersUrl(f);
+  return {
+    subject: NUMBERS_SUBJECT,
+    text: [`Hi ${firstName(f.name)},`, "", `Your LinkedIn numbers for last week (${weekLabel(due.saturday)}) aren't on your fellowship page yet. They were due on Sunday.`, "",
+      "Open the Numbers tab on your page and upload LinkedIn's analytics file for last week. The tab shows how to get the file from LinkedIn.", ...(url ? ["", url] : []), "",
+      "If you're stuck, just reply to this email.", "", "Team Studojo"].join("\n"),
+  };
+}
+/** Fellows who missed their numbers 2 weeks in the last 4 (no file by that Sunday after a week they posted), not yet told. */
+export function numbersTwice(s: Snapshot) {
+  const today = ist(s.now).date;
+  const told = new Set<string>();
+  for (const l of s.log) if (l.kind === "numbers-twice" && WENT(l.status) && Array.isArray(l.meta?.misses)) for (const k of l.meta!.misses as unknown[]) told.add(String(k));
+  const sats = [0, 1, 2, 3].map((i) => addDays(lastSaturday(today), -7 * i)).filter((sat) => addDays(sat, 1) < today);
+  return s.fellows.filter((f) => !f.friend && !f.skip && f.email).map((f) => ({
+    fellow: f,
+    weeks: sats.filter((sat) => postedIn(s, f, addDays(sat, -6), sat) && !(f.uploads ?? []).some((d) => d >= sat && d <= addDays(sat, 1)) && !told.has(`${f.id}:${sat}`)).sort(),
+  })).filter((x) => x.weeks.length >= MISSES_TO_TELL).sort((a, b) => b.weeks.length - a.weeks.length || a.fellow.name.localeCompare(b.fellow.name));
+}
+export function composeNumbersTwice(items: ReturnType<typeof numbersTwice>): Email {
+  const subject = items.length === 1 ? `${items[0].fellow.name} hasn't uploaded numbers for ${items[0].weeks.length} weeks` : `${items.length} fellows haven't uploaded numbers for ${MISSES_TO_TELL} or more weeks`;
+  const lines = [`${items.length === 1 ? "This fellow has" : "These fellows have"} missed the Sunday deadline for their LinkedIn numbers ${MISSES_TO_TELL} or more times in the last 4 weeks:`, ""];
+  for (const x of items) {
+    const url = pageUrl(x.fellow);
+    lines.push(`${x.fellow.name}: ${plural(x.weeks.length, "week")}`, ...x.weeks.map((w) => `- ${weekLabel(w)}`),
+      `WhatsApp: ${x.fellow.whatsapp || "none on file"}${x.fellow.email ? ` | Email: ${x.fellow.email}` : ""}`, ...(url ? [url] : []), "");
+  }
+  lines.push(`You'll hear about a fellow again after ${MISSES_TO_TELL} more missed weeks.`);
+  return { subject, text: lines.join("\n").trim() };
 }
 
 // ---------------------------------------------------------------- the team's emails
