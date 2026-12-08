@@ -405,3 +405,21 @@ test("2 missed posts: one email to the founder after the 9 am report, then again
   const many = R.composeMissedTwice(R.missedTwice(snap(at("2026-12-08", "09:00"), { fellows, posts: [...posts, post(11, 2, "2026-12-04")] })));
   assert.equal(many.subject, "2 fellows have missed 2 or more posts");
 });
+
+test("a fellow left out on the founder's request gets no fellow emails and isn't on the 9 pm list or the 2-missed email (8 Dec 2026)", () => {
+  const jay = fellow(30, "Jay Bhangade", { skip: true, talkedAt: at("2026-11-20", "12:00").toISOString(), lastStoryAt: at("2026-11-20", "12:00").toISOString(), lastWrittenAt: at("2026-12-01", "12:00").toISOString(), onboardingMailAt: null });
+  const ronak = fellow(2, "Ronak");
+  const posts = [post(1, 30, "2026-12-07"), post(2, 30, "2026-12-08"), post(3, 30, "2026-12-04"), post(4, 2, "2026-12-07"), post(5, 2, "2026-12-08"), post(6, 2, "2026-12-04")];
+  const ten = R.plan(snap(at("2026-12-08", "10:00"), { fellows: [jay, ronak], posts }));
+  assert.deepEqual(ten.filter((x) => x.audience === "fellows").map((x) => x.creatorId), [2], "only Ronak");
+  assert.equal(R.composeFellow(snap(at("2026-12-08", "10:20"), { fellows: [jay], posts }), "fellow-day", 30), null, "a queued email for them doesn't go");
+  const ask = { key: "reply:x", kind: "reminder-request", status: "received", creatorId: null, scheduledFor: null, sentAt: null, createdAt: at("2026-12-08", "09:30").toISOString(), meta: { reportDate: "2026-12-07", creatorIds: [30, 2] } };
+  assert.deepEqual(R.openAsks(snap(at("2026-12-08", "09:30"), { fellows: [jay, ronak], posts, log: [ask] })).map((a) => a.creatorId), [2], "not even on a \"send reminder\"");
+  const wa = R.plan(snap(at("2026-12-08", "21:00"), { fellows: [jay, ronak], posts })).find((x) => x.kind === "wa-list");
+  assert.doesNotMatch(wa.email.text, /Jay/);
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-09", "09:00"), { fellows: [jay, ronak], posts })).map((x) => x.fellow.name), ["Ronak"]);
+  assert.equal(R.refill(snap(at("2026-12-08", "11:00"), { fellows: [jay], posts }), jay).why, "left out on the founder's request");
+  // Still in the report, and still watched for replies.
+  assert.match(R.plan(snap(at("2026-12-08", "09:00"), { fellows: [jay, ronak], posts })).find((x) => x.kind === "daily-report").email.text, /Jay Bhangade/);
+  assert.ok(R.replyWatch(snap(at("2026-12-08", "09:00"), { fellows: [jay] })).length === 1);
+});

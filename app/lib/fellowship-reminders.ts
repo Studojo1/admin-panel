@@ -125,6 +125,11 @@ export interface FellowRow {
   id: number; name: string; email: string | null; whatsapp: string | null; slug: string | null;
   /** A friend of the team, not a fellow: no reminders. */
   friend: boolean;
+  /**
+   * Left out of reminders on the founder's request (8 Dec 2026): no fellow emails, not on the 9 pm WhatsApp list or
+   * in the 2-missed-posts email. Still in the 9 am report, and their emails still reach the founder.
+   */
+  skip?: boolean;
   /** Their own plan's posts a week, or the programme's. */
   postsPerWeek: number;
   /** When their onboarding email went (the nudges start the next day), or null. */
@@ -214,7 +219,7 @@ const repliesOf = (s: Snapshot, f: FellowRow) => s.log.filter((l) => l.kind === 
  */
 export function onboarding(s: Snapshot, f: FellowRow): { active: boolean; day: number; why: string } {
   const nudges = s.log.filter((l) => l.kind === "onboard-nudge" && l.creatorId === f.id && (WENT(l.status) || l.status === "merged") && f.onboardingMailAt && l.createdAt >= f.onboardingMailAt).length;
-  const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !f.onboardingMailAt ? "no onboarding email yet" : f.talkedAt ? "talking to their page" : repliesOf(s, f).length ? "replied" : "";
+  const why = f.friend ? "a friend of the team" : f.skip ? "left out on the founder's request" : !f.email ? "no email on file" : !f.onboardingMailAt ? "no onboarding email yet" : f.talkedAt ? "talking to their page" : repliesOf(s, f).length ? "replied" : "";
   return { active: !why, day: nudges + 1, why: why || "waiting for them to start" };
 }
 export type ReplyWhich = "onboard" | "refill" | "other";
@@ -284,7 +289,7 @@ export function refill(s: Snapshot, f: FellowRow): { active: boolean; day: numbe
   const last = f.lastStoryAt;
   const nudges = s.log.filter((l) => l.kind === "refill-nudge" && l.creatorId === f.id && (WENT(l.status) || l.status === "merged") && last && l.createdAt > last).length;
   const replied = last && s.log.some((l) => l.kind === "onboard-reply" && l.creatorId === f.id && l.createdAt > last);
-  const why = f.friend ? "a friend of the team" : !f.email ? "no email on file" : !last ? "hasn't talked to their page yet"
+  const why = f.friend ? "a friend of the team" : f.skip ? "left out on the founder's request" : !f.email ? "no email on file" : !last ? "hasn't talked to their page yet"
     : s.now.getTime() - Date.parse(last) < STALE_DAYS * 86400000 ? "told their page a story in the last week"
     : !(f.lastWrittenAt && f.lastWrittenAt > last) ? "no posts written since their last story"
     : writtenAhead(s, f) >= f.postsPerWeek ? "a week's posts are written ahead" : replied ? "replied" : "";
@@ -375,7 +380,7 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
 
   const posting = isPostingDay(today, s.postingDays);
   if (posting && inWindow(minutes, AT.whatsapp, LATE.whatsapp)) {
-    const items = notPostedOn(s, today);
+    const items = notPostedOn(s, today).filter((x) => !x.fellow.skip);
     for (const who of [PRANAV, VANSHIKA]) add({ key: `wa-list:${today}:${who.key}`, kind: "wa-list", audience: "team", to: who, ...(items.length ? { email: composeWhatsAppList(items, today) } : { skip: "Every fellow with a post today has posted" }) });
   }
 
@@ -390,7 +395,7 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   const dayPlanned = new Set<number>();
   const queuedToday = (fid: number) => dayPlanned.has(fid) || s.log.some((l) => l.key === `fellow-day:${today}:${fid}` && (l.status === "queued" || l.status === "sending"));
   if (posting && inWindow(minutes, AT.fellowEmail, LATE.fellowEmail)) {
-    const todo = shuffle(notPostedOn(s, today).filter((x) => x.fellow.email && !have.has(`fellow-day:${today}:${x.fellow.id}`)), rand);
+    const todo = shuffle(notPostedOn(s, today).filter((x) => x.fellow.email && !x.fellow.skip && !have.has(`fellow-day:${today}:${x.fellow.id}`)), rand);
     for (const x of todo) {
       dayPlanned.add(x.fellow.id);
       add({ key: `fellow-day:${today}:${x.fellow.id}`, kind: "fellow-day", audience: "fellows", to: { key: `fellow-${x.fellow.id}`, name: x.fellow.name, email: x.fellow.email! }, creatorId: x.fellow.id, scheduledFor: nextSlot() });
@@ -400,7 +405,7 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   // 10 am email when it hasn't gone yet, otherwise its own email.
   for (const ask of openAsks(s)) {
     const f = byId.get(ask.creatorId);
-    if (!f || f.friend || !f.email) continue;
+    if (!f || f.friend || f.skip || !f.email) continue;
     const willMerge = queuedToday(f.id) || (posting && minutes < AT.fellowEmail && notPostedOn(s, today).some((x) => x.fellow.id === f.id));
     if (willMerge) continue;
     add({ key: `fellow-missed:${ask.reportDate}:${f.id}`, kind: "fellow-missed", audience: "fellows", to: { key: `fellow-${f.id}`, name: f.name, email: f.email }, creatorId: f.id, scheduledFor: nextSlot(), meta: { reportDate: ask.reportDate } });
@@ -436,11 +441,12 @@ function shuffle<T>(xs: T[], rand: () => number) {
 export function openAsks(s: Snapshot) {
   const have = new Set(s.log.map((l) => l.key));
   const out: { reportDate: string; creatorId: number }[] = [];
+  const left = new Set(s.fellows.filter((f) => f.skip).map((f) => f.id));
   const { date: today, minutes } = ist(s.now);
   const yesterday = addDays(today, -1);
   if (isPostingDay(yesterday, s.postingDays) && minutes >= AT.fellowEmail) {
     for (const x of notPostedOn(s, yesterday)) {
-      if (!x.fellow.email || have.has(`fellow-missed:${yesterday}:${x.fellow.id}`)) continue;
+      if (!x.fellow.email || x.fellow.skip || have.has(`fellow-missed:${yesterday}:${x.fellow.id}`)) continue;
       out.push({ reportDate: yesterday, creatorId: x.fellow.id });
     }
   }
@@ -449,7 +455,7 @@ export function openAsks(s: Snapshot) {
     const reportDate = String(l.meta?.reportDate ?? "");
     const ids = Array.isArray(l.meta?.creatorIds) ? (l.meta!.creatorIds as unknown[]).map(Number) : [];
     for (const id of ids) {
-      if (have.has(`fellow-missed:${reportDate}:${id}`) || out.some((o) => o.reportDate === reportDate && o.creatorId === id)) continue;
+      if (left.has(id) || have.has(`fellow-missed:${reportDate}:${id}`) || out.some((o) => o.reportDate === reportDate && o.creatorId === id)) continue;
       if (missedPosts(s, id, reportDate).length) out.push({ reportDate, creatorId: id });
     }
   }
@@ -465,7 +471,7 @@ export function missedTwice(s: Snapshot) {
   const today = ist(s.now).date, from = addDays(today, -MISS_WINDOW_DAYS);
   const told = new Set<number>();
   for (const l of s.log) if (l.kind === "missed-twice" && WENT(l.status) && Array.isArray(l.meta?.postIds)) for (const id of l.meta!.postIds as unknown[]) told.add(Number(id));
-  return s.fellows.filter((f) => !f.friend).map((f) => ({
+  return s.fellows.filter((f) => !f.friend && !f.skip).map((f) => ({
     fellow: f,
     posts: s.posts.filter((p) => p.creatorId === f.id && p.due < today && p.due >= from && counts(p) && !isUp(p) && !told.has(p.id)).sort((a, b) => a.due.localeCompare(b.due)),
   })).filter((x) => x.posts.length >= MISSES_TO_TELL).sort((a, b) => b.posts.length - a.posts.length || a.fellow.name.localeCompare(b.fellow.name));
@@ -488,7 +494,7 @@ export function composeMissedTwice(items: ReturnType<typeof missedTwice>): Email
  */
 export function composeFellow(s: Snapshot, kind: "fellow-day" | "fellow-missed", creatorId: number, reportDate?: string): { email: Email; merged: string[]; onboard: boolean; refill: boolean } | null {
   const f = s.fellows.find((x) => x.id === creatorId);
-  if (!f || f.friend) return null;
+  if (!f || f.friend || f.skip) return null;
   const today = ist(s.now).date;
   const todays = kind === "fellow-day" ? missedPosts(s, f.id, today) : [];
   const days = kind === "fellow-missed" ? (reportDate ? [reportDate] : []) : openAsks(s).filter((a) => a.creatorId === f.id).map((a) => a.reportDate);
@@ -637,6 +643,7 @@ export function buildView({ now, s, log, settings: st, health }: ViewInput) {
     now: now.toISOString(), today: ist(now).date, mode: st.mode, testTo: st.testTo, startAt: st.startAt, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
     health: { lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError, ...health },
     counts: { active: s.fellows.filter((f) => !f.friend).length },
+    skipped: s.fellows.filter((f) => f.skip).map((f) => f.name),
     // A reply that wasn't a request to send reminders isn't something that went out.
     log: log.filter((l) => !(l.kind === "reminder-request" && l.status === "ignored")),
   };
