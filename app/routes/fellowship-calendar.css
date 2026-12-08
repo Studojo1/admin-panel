@@ -180,6 +180,39 @@
 .fx .search .input { width: 100%; padding-left: 34px; }
 .fx .filters .count { margin-left: auto; color: var(--ink-3); font-size: 13px; }
 .fx .cal-scroll { overflow: visible; }
+/* The week as a calendar (8 Dec 2026): a column per day, a name per post, three colours only. */
+.fx .wk-key { display: flex; flex-wrap: wrap; gap: 6px; }
+.fx .wk-k { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid transparent; font-size: 13px; font-weight: 600; }
+.fx .wk-k b { font-weight: 700; margin-left: 2px; }
+.fx .wk-k[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--ink); }
+.fx .wk-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 0 20px 14px; }
+.fx .wkcal { display: grid; gap: 0; min-width: 980px; border-top: 1px solid var(--line); }
+.fx .wk-day { min-width: 0; padding: 0 6px 14px; border-left: 1px solid var(--line); }
+.fx .wk-day:first-child { border-left: 0; }
+.fx .wk-day.off { background: #FBFBFD; }
+.fx .wk-day.is-today { background: #F2F7FD; }
+.fx .wk-head { display: flex; align-items: baseline; gap: 6px; padding: 12px 4px 10px; color: var(--ink-3); }
+.fx .wk-head .dd { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.fx .wk-head .dn { font: 600 17px/1 var(--serif); color: var(--ink); }
+.fx .wk-day.off .wk-head { flex-direction: column; align-items: center; gap: 4px; }
+.fx .wk-day.is-today .wk-head, .fx .wk-day.is-today .wk-head .dn { color: var(--accent-ink); }
+.fx .wk-head .tdy { font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.fx .wk-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.fx .chip { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px; padding: 4px 8px; border-radius: 8px; border: 1px solid transparent; text-align: left; font-size: 13px; font-weight: 600; line-height: 1.2; }
+.fx .chip .i { flex: none; width: 13px; height: 13px; stroke-width: 2.4; }
+.fx .chip .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fx .chip:hover { filter: brightness(.96); box-shadow: 0 0 0 1px rgba(0, 0, 0, .18); }
+.fx .wk-day.off .chip { padding: 4px; justify-content: center; }
+.fx .wk-day.off .chip .nm { display: none; }
+.fx .c-posted { background: var(--good-tint); color: var(--good); border-color: #BFE3C9; }
+.fx .c-numbers { background: var(--good); color: #fff; }
+.fx .c-missed { background: var(--bad-tint); color: var(--bad); border-color: #F5C6C2; }
+.fx .c-plain { background: var(--card); color: var(--ink-2); border-color: var(--line-2); font-weight: 500; }
+.fx .sj { flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; font-size: 10px; font-weight: 800; line-height: 1; background: rgba(255, 255, 255, .7); color: var(--accent-ink); box-shadow: inset 0 0 0 1px var(--accent-tint-2); }
+.fx .c-numbers .sj { background: rgba(255, 255, 255, .9); }
+.fx .wk-none { margin: 2px 4px; font-size: 12.5px; color: var(--ink-3); }
+.fx .wk-foot { display: flex; align-items: center; gap: 6px; margin: 0; padding: 10px 20px 16px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--ink-3); }
+@media (max-width: 700px) { .fx .chip, .fx .wk-k { min-height: 44px; } .fx .wk-tools { padding: 0 14px 12px; } }
 @media (max-width: 1379px) { .fx .cal-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; } }
 /* display: table beats Tailwind's .grid utility (display: grid), which otherwise splits the header from the rows. */
 .fx table.grid { display: table; width: 100%; border-collapse: separate; border-spacing: 0; min-width: 1260px; table-layout: fixed; }
