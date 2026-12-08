@@ -27,7 +27,7 @@ interface Standing {
 interface LinkedInFile { at: string; periodStart: string | null; periodEnd: string | null; impressions: number | null; membersReached: number | null; newFollowers: number | null }
 type DayState = "posted" | "missed" | "today" | "ahead" | "blocked";
 interface Row {
-  id: number; name: string; college: string | null; field: string | null; cohort: string | null; status: string; joined: string;
+  id: number; name: string; college: string | null; field: string | null; cohort: string | null; programme: string | null; status: string; joined: string;
   connectionsAtJoin: number | null; connections: number | null; standing: Standing; posted: number; measured: number; avg: number;
   best: { title: string; impressions: number; url: string | null } | null; lastPosted: string | null; scheduled: number; drafts: number; stories: number; earlierPosts: number;
   written: number; studojoImpressions: number; noLink: number; linkedinFile: LinkedInFile | null; link: string | null;
@@ -323,7 +323,7 @@ function Fellows({ D }: { D: Dash }) {
                 <tr key={f.id}>
                   <th scope="row">
                     <div className="pd-who"><span className={`avatar sm ${avClass(f.name)}`} aria-hidden="true">{initials(f.name)}</span>
-                      <div><b>{f.name}</b>{cls !== "pill-active" ? <span className={`pill pill-xs ${cls}`}>{label}</span> : null}<small>{[f.college, f.field].filter(Boolean).join(" · ") || "No college saved"}</small></div></div>
+                      <div><b>{f.name}</b>{f.programme ? <span className="pill pill-xs pill-new">{f.programme}</span> : null}{cls !== "pill-active" ? <span className={`pill pill-xs ${cls}`}>{label}</span> : null}<small>{[f.college, f.field].filter(Boolean).join(" · ") || "No college saved"}</small></div></div>
                   </th>
                   <td>
                     {f.week.length ? (

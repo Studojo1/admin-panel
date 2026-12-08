@@ -140,6 +140,9 @@ async function createTables() {
   // network. These fill the last two stages of the applicants' pipeline.
   await db.execute(sql`ALTER TABLE ugc_creators ADD COLUMN IF NOT EXISTS intern_at TIMESTAMPTZ`);
   await db.execute(sql`ALTER TABLE ugc_creators ADD COLUMN IF NOT EXISTS referred_at TIMESTAMPTZ`);
+  // The programme a fellow is on when it isn't the fellowship itself, shown under "Growth Fellowship" on their page
+  // and next to their name in the admin ("Internship 2.0", the founder, 8 Dec 2026). Null for everyone else.
+  await db.execute(sql`ALTER TABLE ugc_creators ADD COLUMN IF NOT EXISTS programme_label TEXT`);
   // 3 Nov 2026, the founder: no post goes up without a photo. Claude suggests
   // one with every draft (photo_idea, carried onto the post when it's approved).
   // photo_url holds a JSON array of "fellow-proof/<creatorId>/<postId>/photo/

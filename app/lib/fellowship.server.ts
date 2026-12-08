@@ -91,6 +91,8 @@ export interface Fellow {
   college: string | null; field: string | null; cohort: string | null; status: string; email: string | null;
   whatsapp: string | null; linkedin: string | null; joined: string; connectionsAtJoin: number | null;
   learnings: string; teamNotes: string; nudgedAt: string | null;
+  /** The programme they're on when it isn't the fellowship itself ("Internship 2.0"); shown on their page and here. */
+  programme: string | null;
   /** Their own posting plan, when the team set one (the founder, 15 Nov 2026); null means the programme's rule. */
   plan: FellowPlan | null;
   /**
@@ -155,6 +157,7 @@ function toFellow(r: Record<string, unknown>): Fellow {
     learnings: String(r.learnings ?? ""), teamNotes: String(r.team_notes ?? ""), nudgedAt: iso(r.nudged_at), plan: planOf(r.plan),
     friend: r.friend === true || r.friend === "t" || r.friend === "true",
     internAt: iso(r.intern_at), referredAt: iso(r.referred_at),
+    programme: String(r.programme_label ?? "").trim() || null,
   };
 }
 function toPost(r: Record<string, unknown>): Post {
@@ -179,7 +182,7 @@ function toDraft(r: Record<string, unknown>): Draft {
 }
 
 const FELLOW_COLS = sql`id, application_id, slug, full_name, email, whatsapp, linkedin_url, college, field, cohort, status,
-  connections_at_join, to_char(joined_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS joined_day, learnings, team_notes, nudged_at, plan, friend, intern_at, referred_at`;
+  connections_at_join, to_char(joined_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS joined_day, learnings, team_notes, nudged_at, plan, friend, intern_at, referred_at, programme_label`;
 const POST_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, to_char(planned_due, 'YYYY-MM-DD') AS planned_due, status, copied_at, own_line, posted_at,
   post_url, impressions, reactions, comments, screenshot_url, metrics_at, review, insight, insight_at, created_at, created_by,
   photo_idea, photo_url, photo_help_at, analytics_url, analytics, rewrite_body, rewrite_at, rewrite_reply`;
@@ -1087,7 +1090,7 @@ export async function programmeDashboard() {
       const up = f.posts.filter(isPosted), m = up.filter(measured);
       const best = m.length ? m.reduce((a, b) => (imp(b) > imp(a) ? b : a)) : null;
       return {
-        id: f.id, name: f.name, college: f.college, field: f.field, cohort: f.cohort, status: f.status, joined: f.joined,
+        id: f.id, name: f.name, college: f.college, field: f.field, cohort: f.cohort, programme: f.programme, status: f.status, joined: f.joined,
         connectionsAtJoin: f.connectionsAtJoin, connections: f.connections, standing: f.standing,
         posted: up.length, measured: m.length, avg: m.length ? Math.round(m.reduce((s, p) => s + imp(p), 0) / m.length) : 0,
         best: best ? { title: best.title, impressions: imp(best), url: best.url } : null,
