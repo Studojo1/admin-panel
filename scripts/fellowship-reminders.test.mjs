@@ -472,3 +472,55 @@ test("the 9 am report lists whose numbers are overdue (the page asks 7 days afte
   assert.deepEqual(R.numbersOverdue(s).map((x) => [x.fellow.name, x.posts.length]), [["Ronak", 2]], "Sara's are in or not due yet; friends left out");
   assert.match(R.plan(s).find((x) => x.kind === "daily-report").email.text, /Numbers not in yet \(asked for 7 days after a post goes up\):\n- Ronak: 2 posts/);
 });
+
+test("last week's numbers (8 Dec 2026): due Sunday; from Monday a line in every post email, or one email on its own", () => {
+  // Week Sun 6 – Sat 12 Dec. Ronak posted in it and uploaded nothing; Sara uploaded on Sunday; Kartik didn't post.
+  const ronak = fellow(1, "Ronak", { uploads: ["2026-12-01"] });
+  const sara = fellow(2, "Sara", { uploads: ["2026-12-13"] });
+  const kartik = fellow(3, "Kartik");
+  const mitra = fellow(4, "Mitra", { friend: true });
+  const up = (id, creatorId, day) => post(id, creatorId, day, { status: "posted", postedAt: at(day, "19:00").toISOString() });
+  const posts = [up(1, 1, "2026-12-08"), up(2, 2, "2026-12-09"), up(3, 4, "2026-12-09"), post(4, 1, "2026-12-14"), post(5, 3, "2026-12-14")];
+  const fellows = [ronak, sara, kartik, mitra];
+  const mon = (t, log = []) => snap(at("2026-12-14", t), { fellows, posts, log });
+  assert.deepEqual(fellows.map((f) => R.numbersDue(mon("10:00"), f)?.saturday ?? null), ["2026-12-12", null, null, null], "only Ronak: posted, nothing since Saturday; never a friend");
+  assert.equal(R.numbersDue(snap(at("2026-12-13", "10:00"), { fellows, posts }), ronak), null, "not before Sunday's deadline has passed");
+  // Ronak has a post today: the line rides in his 10 am email, and no separate email is planned.
+  const ten = R.plan(mon("10:00"));
+  assert.equal(ten.filter((x) => x.kind === "numbers-nudge").length, 0);
+  const c = R.composeFellow(mon("10:00"), "fellow-day", 1);
+  assert.match(c.email.text, /Also: your LinkedIn numbers for Sun 6 Dec to Sat 12 Dec aren't on your page yet\. They were due on Sunday\. Upload the file in the Numbers tab: https:\/\/studojo\.com\/fellowship-growth\/ronak-x\/numbers/);
+  assert.equal(c.numbers, "2026-12-12");
+  // No post today (he put it up before 10 am): the reminder goes on its own, once that week.
+  const done = posts.map((p) => (p.id === 4 ? { ...p, status: "posted", postedAt: at("2026-12-14", "09:00").toISOString() } : p));
+  const own = R.plan(snap(at("2026-12-14", "10:00"), { fellows, posts: done })).filter((x) => x.kind === "numbers-nudge");
+  assert.deepEqual(own.map((x) => [x.creatorId, x.key]), [[1, "numbers:2026-12-12:1"]]);
+  const e = R.composeNumbers(snap(at("2026-12-14", "10:05"), { fellows, posts: done }), 1);
+  assert.equal(e.subject, "Upload last week's LinkedIn numbers");
+  assert.match(e.text, /Your LinkedIn numbers for last week \(Sun 6 Dec to Sat 12 Dec\) aren't on your fellowship page yet\. They were due on Sunday\./);
+  assert.match(e.text, /https:\/\/studojo\.com\/fellowship-growth\/ronak-x\/numbers/);
+  const sent = { key: "numbers:2026-12-12:1", kind: "numbers-nudge", status: "sent", creatorId: 1, scheduledFor: null, sentAt: at("2026-12-14", "10:05").toISOString(), createdAt: at("2026-12-14", "10:00").toISOString(), meta: null };
+  assert.equal(R.plan(snap(at("2026-12-15", "10:00"), { fellows, posts: done, log: [sent] })).filter((x) => x.kind === "numbers-nudge").length, 0, "once a week on its own");
+  // Uploaded since: nothing, and a queued one doesn't go.
+  const uploaded = [{ ...ronak, uploads: ["2026-12-14"] }, sara, kartik];
+  assert.equal(R.composeNumbers(snap(at("2026-12-14", "10:05"), { fellows: uploaded, posts: done }), 1), null);
+  assert.doesNotMatch(R.composeFellow(snap(at("2026-12-14", "10:00"), { fellows: uploaded, posts }), "fellow-day", 1).email.text, /LinkedIn numbers/);
+});
+
+test("numbers missed 2 weeks: one email to the founder on Monday at 9 am, then again only after 2 more", () => {
+  const ronak = fellow(1, "Ronak", { uploads: ["2026-11-29"] });
+  const sara = fellow(2, "Sara", { uploads: ["2026-12-06"] });
+  const up = (id, creatorId, day) => post(id, creatorId, day, { status: "posted", postedAt: at(day, "19:00").toISOString() });
+  // Ronak posted in the weeks to 5 and 12 Dec and uploaded neither by its Sunday; Sara missed only the week to 12 Dec.
+  const posts = [up(1, 1, "2026-12-02"), up(2, 1, "2026-12-09"), up(3, 2, "2026-12-02"), up(4, 2, "2026-12-09")];
+  const s = snap(at("2026-12-14", "09:00"), { fellows: [ronak, sara], posts });
+  assert.deepEqual(R.numbersTwice(s).map((x) => [x.fellow.name, x.weeks]), [["Ronak", ["2026-12-05", "2026-12-12"]]]);
+  const p = R.plan(s).filter((x) => x.kind === "numbers-twice");
+  assert.equal(p[0].to.email, PRANAV.email);
+  assert.equal(p[0].email.subject, "Ronak hasn't uploaded numbers for 2 weeks");
+  assert.match(p[0].email.text, /Ronak: 2 weeks\n- Sun 29 Nov to Sat 5 Dec\n- Sun 6 Dec to Sat 12 Dec/);
+  assert.deepEqual(p[0].meta.misses, ["1:2026-12-05", "1:2026-12-12"]);
+  const told = { key: "numbers2:2026-12-14", kind: "numbers-twice", status: "sent", creatorId: null, scheduledFor: null, sentAt: at("2026-12-14", "09:00").toISOString(), createdAt: at("2026-12-14", "09:00").toISOString(), meta: { misses: p[0].meta.misses } };
+  assert.equal(R.numbersTwice(snap(at("2026-12-21", "09:00"), { fellows: [ronak, sara], posts, log: [told] })).length, 0, "not again for the same weeks");
+  assert.equal(R.plan(snap(at("2026-12-15", "09:00"), { fellows: [ronak, sara], posts })).filter((x) => x.kind === "numbers-twice").length, 0, "Mondays only");
+});
