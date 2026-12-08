@@ -423,3 +423,9 @@ test("a fellow left out on the founder's request gets no fellow emails and isn't
   assert.match(R.plan(snap(at("2026-12-08", "09:00"), { fellows: [jay, ronak], posts })).find((x) => x.kind === "daily-report").email.text, /Jay Bhangade/);
   assert.ok(R.replyWatch(snap(at("2026-12-08", "09:00"), { fellows: [jay] })).length === 1);
 });
+
+test("the page names who is left out, and until when", () => {
+  const v = R.buildView({ now: at("2026-12-08", "12:00"), s: snap(at("2026-12-08", "12:00"), { fellows: [fellow(30, "Jay Bhangade", { skip: true }), fellow(12, "Harsh Pratap", { skip: true, skipUntil: "2026-12-13" }), fellow(2, "Ronak")] }), log: [],
+    settings: { mode: "live", testTo: "", startAt: null, updatedBy: null, updatedAt: null, lastTickAt: null, lastInboxAt: null, lastInboxError: null }, health: { sending: true, sender: "x", inbox: true, infoInbox: false, team: true } });
+  assert.deepEqual(v.skipped, ["Jay Bhangade", "Harsh Pratap (until Sun 13 Dec)"]);
+});

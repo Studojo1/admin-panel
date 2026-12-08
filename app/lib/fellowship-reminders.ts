@@ -130,6 +130,8 @@ export interface FellowRow {
    * in the 2-missed-posts email. Still in the 9 am report, and their emails still reach the founder.
    */
   skip?: boolean;
+  /** When the skip is only for a while: the last day left out (India time). */
+  skipUntil?: string | null;
   /** Their own plan's posts a week, or the programme's. */
   postsPerWeek: number;
   /** When their onboarding email went (the nudges start the next day), or null. */
@@ -643,7 +645,7 @@ export function buildView({ now, s, log, settings: st, health }: ViewInput) {
     now: now.toISOString(), today: ist(now).date, mode: st.mode, testTo: st.testTo, startAt: st.startAt, updatedBy: st.updatedBy, updatedAt: st.updatedAt,
     health: { lastTickAt: st.lastTickAt, lastInboxAt: st.lastInboxAt, lastInboxError: st.lastInboxError, ...health },
     counts: { active: s.fellows.filter((f) => !f.friend).length },
-    skipped: s.fellows.filter((f) => f.skip).map((f) => f.name),
+    skipped: s.fellows.filter((f) => f.skip).map((f) => (f.skipUntil ? `${f.name} (until ${dayLabel(f.skipUntil)})` : f.name)),
     // A reply that wasn't a request to send reminders isn't something that went out.
     log: log.filter((l) => !(l.kind === "reminder-request" && l.status === "ignored")),
   };
@@ -727,3 +729,4 @@ function decodeWords(v: string): string {
   return v.replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (_, _cs, enc, data) =>
     enc.toLowerCase() === "b" ? Buffer.from(data, "base64").toString("utf8") : qp(data.replace(/_/g, " ")));
 }
+
