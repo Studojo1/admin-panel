@@ -458,19 +458,17 @@ test("the queue (9 Dec 2026): a post missed and moved up still counts as missed 
   assert.equal(R.missedTwice(snap(at("2026-12-10", "09:00"), { fellows, posts: [{ ...twice, status: "posted" }] })).length, 1);
 });
 
-test("the 9 am report lists whose numbers are overdue (the page asks 7 days after a post goes up)", () => {
-  const fellows = [fellow(1, "Ronak"), fellow(2, "Sara"), fellow(3, "Mitra", { friend: true })];
-  const posts = [
-    post(1, 1, "2026-12-07", { status: "posted" }),
-    post(2, 1, "2026-11-27", { status: "posted", postedAt: at("2026-11-27", "19:00").toISOString(), impressions: null }),
-    post(3, 1, "2026-11-26", { status: "posted", postedAt: at("2026-11-26", "19:00").toISOString(), impressions: null }),
-    post(4, 2, "2026-11-27", { status: "posted", postedAt: at("2026-11-27", "19:00").toISOString(), impressions: 900 }),
-    post(5, 2, "2026-12-03", { status: "posted", postedAt: at("2026-12-03", "19:00").toISOString(), impressions: null }),
-    post(6, 3, "2026-11-27", { status: "posted", postedAt: at("2026-11-27", "19:00").toISOString(), impressions: null }),
-  ];
-  const s = snap(at("2026-12-08", "09:00"), { fellows, posts });
-  assert.deepEqual(R.numbersOverdue(s).map((x) => [x.fellow.name, x.posts.length]), [["Ronak", 2]], "Sara's are in or not due yet; friends left out");
-  assert.match(R.plan(s).find((x) => x.kind === "daily-report").email.text, /Numbers not in yet \(asked for 7 days after a post goes up\):\n- Ronak: 2 posts/);
+test("the 9 am report lists who owes last week's numbers, by the reminders' rule, never anyone left out (9 Dec 2026)", () => {
+  const up = (id, creatorId, day) => post(id, creatorId, day, { status: "posted", postedAt: at(day, "19:00").toISOString() });
+  const fellows = [fellow(1, "Ronak", { uploads: ["2026-12-01"] }), fellow(2, "Sara", { uploads: ["2026-12-06"] }), fellow(3, "Mitra", { friend: true }), fellow(12, "Harsh", { skip: true, skipUntil: "2026-12-13" })];
+  const posts = [up(1, 1, "2026-12-02"), up(2, 2, "2026-12-02"), up(3, 3, "2026-12-02"), up(4, 12, "2026-12-02"), post(5, 1, "2026-12-08"), post(6, 12, "2026-12-08")];
+  const s = snap(at("2026-12-09", "09:00"), { fellows, posts });
+  assert.deepEqual(R.numbersOverdue(s).map((x) => x.fellow.name), ["Ronak"], "Sara uploaded since Saturday; friends and paused fellows left out");
+  const text = R.plan(s).find((x) => x.kind === "daily-report").email.text;
+  assert.match(text, /Last week's LinkedIn numbers not in yet \(due Sunday, Sun 29 Nov to Sat 5 Dec\)\. They get a reminder every weekday until they upload:\n- Ronak/);
+  assert.doesNotMatch(text.split("Last week's")[1], /Harsh|Sara/);
+  assert.match(text, /The 1 fellow who didn't post get a reminder email at 10 am today/, "Harsh isn't counted");
+  assert.match(text, /No reminder to Harsh: left out on your request\./);
 });
 
 test("last week's numbers (8 Dec 2026): due Sunday; every weekday until they upload, a line in the post email or an email on its own", () => {

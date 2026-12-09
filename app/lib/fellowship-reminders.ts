@@ -537,15 +537,13 @@ export function composeMissedTwice(items: ReturnType<typeof missedTwice>): Email
 }
 
 /**
- * Posts whose numbers are overdue: the fellow page asks for a post's numbers 7 days after it went up (typed in,
- * or from Sunday's LinkedIn file). Posts that went up in the last 21 days, fellows only.
+ * Fellows whose numbers are overdue, by the same rule as their reminders (numbersDue): last week's LinkedIn file,
+ * due Sunday, not in yet. Not friends or fellows left out (9 Dec 2026: the founder saw Harsh, paused, listed; and
+ * counting posts without typed numbers listed fellows who upload the file every week).
  */
 export function numbersOverdue(s: Snapshot) {
-  const today = ist(s.now).date;
-  return s.fellows.filter((f) => !f.friend).map((f) => ({
-    fellow: f,
-    posts: s.posts.filter((p) => p.creatorId === f.id && isUp(p) && p.postedAt && p.impressions == null && addDays(ist(new Date(p.postedAt)).date, 7) < today),
-  })).filter((x) => x.posts.length).sort((a, b) => b.posts.length - a.posts.length || a.fellow.name.localeCompare(b.fellow.name));
+  return s.fellows.map((f) => ({ fellow: f, due: numbersDue(s, f) })).filter((x) => x.due)
+    .map((x) => ({ fellow: x.fellow, saturday: x.due!.saturday })).sort((a, b) => a.fellow.name.localeCompare(b.fellow.name));
 }
 
 /**
@@ -728,8 +726,11 @@ export function composeReport(items: ReturnType<typeof dueOn>, date: string, num
   const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`, ""];
   if (down.length) lines.push("Not posted:", ...down.map((x) => `- ${x.fellow.name}: "${x.posts.filter((p) => !isUp(p)).map((p) => p.title).join('", "')}"`), "");
   if (up.length) lines.push("Posted:", ...up.map((x) => `- ${x.fellow.name}${x.posts[0].postUrl ? `: ${x.posts[0].postUrl}` : ""}`), "");
-  if (down.length) lines.push(`The ${plural(down.length, "fellow")} who didn't post get a reminder email at 10 am today, inside their email for today's post when they have one. Reply "send reminder" to send them now instead.`, "");
-  if (numbers.length) lines.push("Numbers not in yet (asked for 7 days after a post goes up):", ...numbers.map((x) => `- ${x.fellow.name}: ${plural(x.posts.length, "post")}`));
+  const reminded = down.filter((x) => !x.fellow.skip), left = down.filter((x) => x.fellow.skip);
+  if (reminded.length) lines.push(`The ${plural(reminded.length, "fellow")} who didn't post get a reminder email at 10 am today, inside their email for today's post when they have one. Reply "send reminder" to send them now instead.`);
+  if (left.length) lines.push(`No reminder to ${left.map((x) => x.fellow.name).join(" or ")}: left out on your request.`);
+  if (down.length) lines.push("");
+  if (numbers.length) lines.push(`Last week's LinkedIn numbers not in yet (due Sunday, ${weekLabel(numbers[0].saturday)}). They get a reminder every weekday until they upload:`, ...numbers.map((x) => `- ${x.fellow.name}`));
   return { subject: `${REPORT_SUBJECT}: ${dayLabel(date)}`, text: lines.join("\n").trim() };
 }
 export const WHATSAPP_MESSAGE = "Hi! Today's post isn't up on LinkedIn yet. It's ready on your fellowship page. Once it's up, please paste the post's link on your page. Team Studojo";
