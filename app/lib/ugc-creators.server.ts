@@ -135,6 +135,8 @@ async function createTables() {
   // The day a post was first meant for, kept when a missed post moves up the calendar (fellowship-rollover.server.ts,
   // 29 Nov 2026). Week counts go by it, so a moved post never makes a week look complete. NULL: never moved.
   await db.execute(sql`ALTER TABLE ugc_creator_posts ADD COLUMN IF NOT EXISTS planned_due DATE`);
+  // The same for a draft the queue moves before it's approved (12 Dec 2026), so approval can carry it to the post.
+  await db.execute(sql`ALTER TABLE ugc_creator_drafts ADD COLUMN IF NOT EXISTS planned_due DATE`);
   // What a fellow went on to, marked by the team on their applicant profile:
   // the growth internship at Studojo, or a referral to someone hiring in our
   // network. These fill the last two stages of the applicants' pipeline.
