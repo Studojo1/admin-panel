@@ -469,8 +469,9 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     await sendTeam(st, { key: `reply-ack:${id}`, kind: "reply-ack", audience: "team", to: snap.team.pranav, email: R.composeReplyAck(reportDate, t) });
   }
 
-  // A fellow wrote to either inbox: the founder gets it at once, labelled by the email of ours it answers. Only a reply
-  // to an onboarding or out-of-stories email (or a post email that carried its line) stops those daily emails.
+  // A fellow wrote to either inbox: the founder gets it at once, labelled by the email of ours it answers. Any email
+  // from a fellow still onboarding stops their onboarding emails; only a reply to the out-of-stories email (or a post
+  // email that carried its line) stops those (R.replyStops).
   const testing = st.mode === "test";
   const sent = fellows.length ? (await rows(sql`
     SELECT key, kind, creator_id, subject, sent_at, meta FROM fellowship_reminder_log
@@ -492,15 +493,17 @@ async function checkInbox(st: Settings, snap: R.Snapshot, now: Date): Promise<bo
     const text = R.replyText(parsed.text).slice(0, 2000);
     const answered = R.repliedTo(parsed.headers.subject, sent.filter((x) => x.creatorId === w.id).map((x) => x.mail), sentAt);
     const which = R.replyWhich(answered);
-    const replyKind: R.Kind = which === "other" ? "fellow-reply" : "onboard-reply";
+    const stops = R.replyStops(w, answered);
+    // An "onboard-reply" row is what stops a sequence (R.onboarding, R.refill); meta.which says which one.
+    const replyKind: R.Kind = stops ? "onboard-reply" : "fellow-reply";
     const inserted = await rows(sql`INSERT INTO fellowship_reminder_log (key, kind, audience, to_name, to_email, creator_id, subject, status, mode, meta)
-      VALUES (${keyFor(st.mode, key)}, ${replyKind}, 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text, which, answered: answered?.key ?? null })}::jsonb)
+      VALUES (${keyFor(st.mode, key)}, ${replyKind}, 'team', ${w.name}, ${w.email}, ${w.id}, ${parsed.headers.subject ?? null}, 'received', ${st.mode}, ${JSON.stringify({ text, which: stops ?? which, label: which, answered: answered?.key ?? null })}::jsonb)
       ON CONFLICT (key) DO NOTHING RETURNING id`);
     if (!inserted.length) continue;
     news = true;
-    await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text, which, parsed.headers.subject), replyTo: w.email }, `${w.name} via Studojo`);
+    await sendTeam(st, { key: `onboard-alert:${id}`, kind: "onboard-alert", audience: "team", to: snap.team.pranav, creatorId: w.id, email: R.composeOnboardAlert(w, text, which, parsed.headers.subject, stops), replyTo: w.email }, `${w.name} via Studojo`);
     // Anything of that sequence still waiting to go to them today is dropped.
-    if (which !== "other") await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind = ${`${which}-nudge`} AND creator_id = ${w.id} AND status = 'queued'`);
+    if (stops) await db.execute(sql`UPDATE fellowship_reminder_log SET status = 'skipped', error = 'They replied' WHERE kind = ${`${stops}-nudge`} AND creator_id = ${w.id} AND status = 'queued'`);
   }
   return news;
 }
