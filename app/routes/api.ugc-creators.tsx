@@ -2,7 +2,8 @@ import type { Route } from "./+types/api.ugc-creators";
 import { requireAdmin } from "~/lib/auth-helper.server";
 import db from "~/lib/db.server";
 import { sql } from "drizzle-orm";
-import { planOf } from "~/lib/fellowship.server";
+import { postingDaysOf } from "~/lib/fellowship-desk";
+import { planOf, programmeRules } from "~/lib/fellowship.server";
 import {
   creatorStats,
   ensureCreatorTables,
@@ -160,6 +161,12 @@ export async function action({ request }: Route.ActionArgs) {
   if (body.intent === "set-plan") {
     const plan = body.postsPerWeek == null ? null : planOf({ postsPerWeek: body.postsPerWeek, studojoPerWeek: body.studojoPerWeek ?? 0 });
     if (body.postsPerWeek != null && !plan) return Response.json({ error: "Posts a week is 1 to 7, and Studojo posts can't be more than that." }, { status: 400 });
+    // One post a posting day: a plan of more posts than a week has posting days could only be met on the other days
+    // (audit, 12 Dec 2026: 6 or 7 a week put posts on weekends).
+    const days = postingDaysOf((await programmeRules()).postingDays);
+    if (plan && plan.postsPerWeek > days.length) {
+      return Response.json({ error: `A week has ${days.length} posting days (${days.join(", ")}), so a plan can have at most ${days.length} posts a week.` }, { status: 400 });
+    }
     const r = await db.execute(sql`UPDATE ugc_creators SET plan = ${plan ? JSON.stringify(plan) : null}::jsonb WHERE id = ${id} RETURNING id`);
     if (!r.rows.length) return Response.json({ error: "Creator not found" }, { status: 404 });
     return Response.json({ ok: true, plan });

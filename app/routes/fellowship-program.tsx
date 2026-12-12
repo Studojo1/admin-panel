@@ -25,7 +25,9 @@ interface Standing {
   impressions: number; atRisk: boolean; lastActivity: string | null; nextMilestone: { name: string; weeksToGo: number } | null;
 }
 interface LinkedInFile { at: string; periodStart: string | null; periodEnd: string | null; impressions: number | null; membersReached: number | null; newFollowers: number | null }
-type DayState = "posted" | "missed" | "today" | "ahead" | "blocked";
+// "missed": past due and not up (a post the queue moved up after a miss is past due on its new day). "paused": a paused
+// fellow's open post, which isn't due.
+type DayState = "posted" | "missed" | "today" | "ahead" | "blocked" | "paused";
 interface Row {
   id: number; name: string; college: string | null; field: string | null; cohort: string | null; programme: string | null; status: string; joined: string;
   connectionsAtJoin: number | null; connections: number | null; standing: Standing; posted: number; measured: number; avg: number;
@@ -186,7 +188,7 @@ function Dashboard({ D, at }: { D: Dash; at: string | null }) {
 
         <section className="pd-stats" aria-label="The numbers that matter" data-tour="pd-plan">
           <Stat label="Studojo post impressions" value={kfmt(D.now.impressions)} of={`of ${kfmt(G.impressions)} by ${fmt(G.by)}`} fill={pct(D.now.impressions, G.impressions)} mark={pct(impPlan, G.impressions)} markLabel={`Plan for today: ${kfmt(impPlan)}`}
-            foot={<><span className={`pill ${impGap >= 0 ? "pill-active" : "pill-risk"}`}>{impGap >= 0 ? "On plan" : `Behind plan by ${kfmt(-impGap)}`}</span>{perDay ? <span>Needs {kfmt(perDay)} a day from here</span> : null}</>} />
+            foot={<><span className={`pill ${impGap >= 0 ? "pill-active" : "pill-risk"}`}>{impGap >= 0 ? "On plan" : `Behind plan by ${kfmt(-impGap)}`}</span>{perDay ? <span>Needs {kfmt(perDay)} a day from here</span> : null}<span title="Removed fellows and friends of the team are left out of every number here.">Fellows still in the programme</span></>} />
           <Stat label="Posted this week" value={num(w.posted)} of={`of ${num(w.scheduled)} due this week`} fill={pct(w.posted, w.scheduled)} mark={pct(w.dueByToday, w.scheduled)} markLabel={`Due by today: ${num(w.dueByToday)}`}
             foot={<>{w.missed ? <span className="pill pill-risk">{num(w.missed)} past due</span> : <span className="pill pill-active">Nothing past due</span>}<span>{num(w.postedToday)} today</span></>} />
           <Stat label="Fellows posting" value={num(D.now.posting)} of={`of ${num(active.length)} active fellows`} fill={pct(D.now.posting, active.length)}
@@ -244,8 +246,8 @@ function Attention({ D, active }: { D: Dash; active: Row[] }) {
     ["review", p.drafting, "draft to review", "drafts to review", "Claude's drafts. A fellow sees a post only after someone approves it.", "warn"],
     ["write", unwritten, "post not written for this week", "posts not written for this week", `${num(w.scheduled)} approved of ${num(w.target)} (each active fellow's weekly posts).`, "warn"],
     ["review", p.fellowVersions, "fellow's own version to approve", "fellows' own versions to approve", "Their post stays locked until you approve it or keep the original.", "warn"],
-    ["late", p.overdueThisWeek, "post past due this week", "posts past due this week", "Due before today and not marked posted on the fellow's page.", "bad"],
-    ["late", p.overdue - p.overdueThisWeek, "post from earlier weeks never marked posted", "posts from earlier weeks never marked posted", "Fellows still see these under Numbers and can mark them posted.", "warn"],
+    ["late", p.overdueThisWeek, "post past due this week", "posts past due this week", "Missed on its day this week and still not up: the queue has moved it to a later day on their page.", "bad"],
+    ["late", p.overdue - p.overdueThisWeek, "post from earlier weeks never marked posted", "posts from earlier weeks never marked posted", "Missed in an earlier week and still not up: the queue keeps moving them up their calendar.", "warn"],
     ["person", atRisk, "fellow at risk", "fellows at risk", "Posts due this week and none posted yet.", "bad"],
     ["link", p.noLink, "post with no link", "posts with no link", "Marked posted without the post's link, so their numbers can't come in from the LinkedIn file.", "warn"],
     ["numbers", p.awaitingNumbers, "post with no numbers", "posts with no numbers", "Posted, and no impressions yet. They don't count toward the goal until they have numbers.", "warn"],
@@ -281,7 +283,7 @@ const SORTS: [string, string, (a: Row, b: Row) => number][] = [
   ["joined", "Newest first", (a, b) => b.joined.localeCompare(a.joined)],
   ["name", "Name", (a, b) => a.name.localeCompare(b.name)],
 ];
-const DOT_LABEL: Record<DayState, string> = { posted: "posted", missed: "past due, not posted", today: "due today", ahead: "coming up", blocked: "on hold" };
+const DOT_LABEL: Record<DayState, string> = { posted: "posted", missed: "past due, not posted", today: "due today", ahead: "coming up", blocked: "on hold", paused: "paused, not due" };
 
 function Fellows({ D }: { D: Dash }) {
   const [q, setQ] = useState("");
@@ -328,7 +330,7 @@ function Fellows({ D }: { D: Dash }) {
                   <td>
                     {f.week.length ? (
                       <div className="pd-week" aria-label={`${s.thisWeek.posted} of ${s.thisWeek.due} posted this week`}>
-                        <span className="pd-dots">{f.week.map((p) => <i key={p.id} className={`d-${p.state}${p.kind === "studojo" ? " sj" : ""}`} title={`${DOWS[day(p.due).getUTCDay()]} ${fmt(p.due)}${p.kind === "studojo" ? " · Studojo" : ""}: ${p.title} (${DOT_LABEL[p.state]})`} />)}</span>
+                        <span className="pd-dots">{f.week.map((p) => <i key={p.id} className={`d-${p.state === "paused" ? "ahead" : p.state}${p.kind === "studojo" ? " sj" : ""}`} title={`${DOWS[day(p.due).getUTCDay()]} ${fmt(p.due)}${p.kind === "studojo" ? " · Studojo" : ""}: ${p.title} (${DOT_LABEL[p.state]})`} />)}</span>
                         <small className="tnum">{s.thisWeek.posted}/{s.thisWeek.due}</small>
                       </div>
                     ) : <small>{f.status === "paused" ? "Paused" : f.written ? "Nothing written this week" : "Nothing written yet"}</small>}

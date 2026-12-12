@@ -25,8 +25,10 @@ interface Feedback { id: string; t: string; text: string; by?: string; resolvedA
 interface Version { t: string; by: "claude" | "team"; title: string; body: string; note?: string }
 interface Verdict { level: "good" | "okay" | "bad" | "ugly" | null; ratio: number | null; base: number | null; basis: string | null }
 interface Review { approvedAt: string; approvedBy: string | null; angle: string; claudeTitle: string; claudeBody: string; editedByTeam: boolean; feedback: Feedback[]; blocked?: { at: string; by: string; reason: string } | null; teamPhotos?: string[];
-  /** Each time the post was missed and moved up the calendar (fellowship-rollover.server.ts). */
-  moved?: { from: string; to: string; at: string; why?: string }[] }
+  /** Each time the queue moved the post up the calendar, and why (fellowship-rollover.server.ts): only "missed" is a miss. */
+  moved?: { from: string; to: string; at: string; why?: string }[];
+  /** Set when the queue retired it: an old missed personal post beyond the two-week backlog. */
+  retired?: { at: string; why: string } | null }
 interface Post {
   id: number; creatorId: number; title: string; body: string; kind: Kind; due: string; status: string; copiedAt: string | null; ownLine: string | null;
   postedAt: string | null; url: string | null; impressions: number | null; reactions: number | null; comments: number | null; screenshot: string | null;
@@ -36,6 +38,10 @@ interface Post {
   numbersEmailedAt?: string | null;
   analytics: PostAnalytics | null; analyticsFiles: string[];
   fellowVersion: { text: string; at: string } | null; versionReply: string | null;
+  /** What the post editor opened (title, text, type, day): sent back with a save, which is refused if the post changed since. */
+  version: string;
+  /** The day it was first meant for, when the queue has moved it. */
+  planned: string | null;
 }
 interface AnalyticsWeek {
   id: number; file: string; uploadedAt: string; periodStart: string | null; periodEnd: string | null; totals: Record<string, number>;
@@ -53,6 +59,10 @@ interface Fellow {
   id: number; name: string; first: string; slug: string | null; link: string | null; college: string | null; field: string | null; cohort: string | null;
   status: string; email: string | null; whatsapp: string | null; linkedin: string | null; joined: string; connectionsAtJoin: number | null; connections: number | null;
   learnings: string; teamNotes: string; nudgedAt: string | null; internAt: string | null; referredAt: string | null; programme: string | null; stories: number; earlierPosts: number; standing: Standing; posts: Post[]; drafts: Draft[];
+  /** The versions of the notes and "what works" the page opened, sent back with a save. */
+  teamNotesVersion: string; learningsVersion: string;
+  /** Posts the queue retired (old missed personal posts beyond the two-week backlog): in no count or view, listed in the drawer. */
+  retired: Post[];
   /** Their own weekly plan (posts a week, and how many are Studojo posts), or null for the programme's rule. */
   plan: { postsPerWeek: number; studojoPerWeek: number } | null;
   /** A friend of the team, not a fellow: personal posts only, no reminders, not in the programme's numbers. */
@@ -66,7 +76,7 @@ interface Rules {
 }
 interface Story { id: number; creatorId: number; prompt: string | null; text: string; spoken: boolean; createdAt: string }
 interface Desk {
-  today: string; thisWeek: string; rules: Rules; playbook: { text: string; updatedAt: string | null; by: string | null }; programmeStart: string;
+  today: string; thisWeek: string; rules: Rules; playbook: { text: string; version: string; updatedAt: string | null; by: string | null }; programmeStart: string;
   totals: { impressions: number; studojoImpressions: number; measuredPosts: number; avgPerPost: number; avgPerStudojoPost: number; storiesCollected: number; draftsWaiting: number; draftsSentBack: number; versionsWaiting: number };
   weekly: { week: string; impressions: number; partial: boolean }[]; stories: Story[]; fellows: Fellow[];
 }
@@ -188,13 +198,17 @@ const SLOT: Record<string, Slot> = {
   photo: { key: "photo", label: "No photo", icon: "alert" },
   askedPhoto: { key: "photo", label: "No photo: offered a stock image", icon: "alert" },
   version: { key: "review", label: "Their version to approve", icon: "pen" },
+  retired: { key: "paused", label: "Retired (backlog)", icon: "pause" },
 };
 function postSlot(p: Post, today: string, paused: boolean, friend = false): Slot {
   if (p.status === "blocked") return SLOT.blocked;
   if (p.status === "posted") return p.impressions != null ? SLOT.numbers : SLOT.posted;
+  // Retired from the backlog, or any status that isn't on the fellow's page: never shown as ready.
+  if (p.status !== "ready") return SLOT.retired;
+  // A paused fellow's posts aren't due, so never missed (audit, 12 Dec 2026: Missed was checked first).
+  if (paused) return SLOT.paused;
   // A friend isn't held to the programme's days: a late post is just not up yet.
   if (p.due < today && !friend) return SLOT.missed;
-  if (paused) return SLOT.paused;
   // The fellow rewrote it: locked on their page until the team decides.
   if (p.fellowVersion) return SLOT.version;
   // No post goes up without a photo: the fellow's page keeps it locked until one is added.
@@ -214,12 +228,18 @@ const CAL: Record<(typeof CAL_KEYS)[number], { label: string; icon: string }> = 
   missed: { label: "Missed", icon: "alert" },
 };
 const CAL_ORDER: Record<CalState, number> = { missed: 0, posted: 1, numbers: 2, plain: 3 };
-function calState(p: Post, today: string, friend: boolean): CalState {
+function calState(p: Post, today: string, friend: boolean, paused = false): CalState {
   if (p.status === "posted") return p.impressions != null ? "numbers" : "posted";
-  // A friend isn't held to the programme's days, and a post on hold is the team's to release.
-  if (p.status !== "blocked" && !friend && p.due < today) return "missed";
+  // A friend isn't held to the programme's days, a paused fellow's posts aren't due, and a post on hold is the team's
+  // to release. Only a ready post can be missed.
+  if (p.status === "ready" && !friend && !paused && p.due < today) return "missed";
   return "plain";
 }
+/**
+ * A move the queue logged as a miss. It logs why ("missed", "paused", "waiting", "off day", "pushed", "studojo first"):
+ * only "missed" is one. A move from before moves said why is a miss when its day had passed (fellowship-desk.ts isMissMove).
+ */
+const isMissMove = (m: { from: string; at: string; why?: string }) => (m.why ? m.why === "missed" : m.from < istDay(m.at));
 function fellowState(f: Fellow): [string, string, string] {
   if (f.status === "paused") return ["paused", "Paused", "pill-paused"];
   // A friend of the team isn't held to the programme's rules, so never "at risk" or "hasn't posted".
@@ -440,13 +460,13 @@ function Desk(P: DeskProps) {
       for (const p of f.posts) {
         const open = () => setDrawer({ mode: "post", id: f.id, postId: p.id });
         if (p.due === date) {
-          const st = calState(p, today, f.friend);
+          const st = calState(p, today, f.friend, f.status === "paused");
           const note = st === "plain" ? (p.status === "blocked" ? "on hold" : p.due === today ? "due today" : "coming up") : CAL[st].label.toLowerCase();
           out.push({ key: `p${p.id}`, f, state: st, kind: p.kind, title: p.title, note, open });
         }
-        // A missed post that moved up the calendar still counts as missed on the day it was meant for. A move made
-        // before its day was over (a week off the team agreed to) isn't a miss.
-        if (!f.friend) for (const m of p.review?.moved ?? []) if (m.from === date && m.from < istDay(m.at)) out.push({ key: `m${p.id}-${m.from}`, f, state: "missed", kind: p.kind, title: p.title, note: `missed, moved to ${fmt(m.to)}`, open });
+        // A missed post that moved up the calendar still counts as missed on the day it was meant for. Moves for other
+        // reasons (a paused fellow, a post waiting on the team, an off day, pushed back) aren't misses and aren't shown.
+        if (!f.friend) for (const m of p.review?.moved ?? []) if (m.from === date && isMissMove(m)) out.push({ key: `m${p.id}-${m.from}`, f, state: "missed", kind: p.kind, title: p.title, note: `missed, moved to ${fmt(m.to)}`, open });
       }
     }
     return out.sort((x, y) => CAL_ORDER[x.state] - CAL_ORDER[y.state] || x.f.name.localeCompare(y.f.name));
@@ -497,6 +517,7 @@ function Desk(P: DeskProps) {
                   {daysLeft ? <>{plural(daysLeft, "day")} to go: about <b>{kfmt(perWeek)} a week</b> from here.</> : null}
                   {lastFull ? ` Last full week: ${kfmt(lastFull.impressions)}.` : ""}
                   {` ${num(dueThisWeek)} posts due this week.`}
+                  {" Counts fellows still in the programme: removed fellows and friends of the team are left out."}
                 </p>
               </div>
               <WeekChart weekly={D.weekly.filter((w) => w.week >= D.programmeStart).slice(-4)} perWeek={perWeek} weekNo={weekNo} />
@@ -507,7 +528,7 @@ function Desk(P: DeskProps) {
               <div className="stat"><dt>Active this week</dt><dd>{activeThisWeek} <small>of {prog.length}</small></dd></div>
               <div className={`stat${atRisk ? " warn" : ""}`}><dt>At risk</dt><dd>{atRisk}</dd></div>
               <div className="stat"><dt>Numbers awaiting</dt><dd>{numbersAwaiting}</dd></div>
-              <div className="stat"><dt>Studojo-post impressions</dt><dd>{kfmt(T.studojoImpressions)}</dd></div>
+              <div className="stat" title="Fellows still in the programme: removed fellows and friends of the team are left out."><dt>Studojo-post impressions</dt><dd>{kfmt(T.studojoImpressions)}</dd></div>
             </dl>
           </section>
 
@@ -588,7 +609,7 @@ function Desk(P: DeskProps) {
           <div className="scrim" onClick={() => setDrawer(null)} />
           <aside className="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
             {drawer.mode === "fellow" && byId(drawer.id) ? <FellowView f={byId(drawer.id)!} D={D} act={act} creatorApi={creatorApi} setDrawer={setDrawer} nudge={(id) => P.setNudge({ id })} copyPlan={copyPlan} toast={toast} /> : null}
-            {drawer.mode === "review" && byId(drawer.id) ? <ReviewView f={byId(drawer.id)!} D={D} act={act} setDrawer={setDrawer} draftId={drawer.draftId} /> : null}
+            {drawer.mode === "review" && byId(drawer.id) ? <ReviewView f={byId(drawer.id)!} D={D} act={act} setDrawer={setDrawer} draftId={drawer.draftId} toast={toast} /> : null}
             {drawer.mode === "post" ? <PostEditor D={D} state={drawer} byId={byId} act={act} upload={uploadPhoto} creatorApi={creatorApi} setDrawer={setDrawer} postDays={POST_DAYS} /> : null}
             {drawer.mode === "add-fellow" ? <AddFellow D={D} creatorApi={creatorApi} setDrawer={setDrawer} toast={toast} /> : null}
             {drawer.mode === "queue" ? <QueueView D={D} setDrawer={setDrawer} /> : null}
@@ -799,8 +820,9 @@ function Attention(p: {
 
 // ---------------------------------------------------------------- results + lessons
 function Results({ D, act }: { D: Desk; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null> }) {
-  // The programme's posts: a friend of the team's posts aren't in its numbers.
-  const posts = D.fellows.filter((f) => !f.friend).flatMap((f) => f.posts).filter((p) => p.status === "posted" && p.impressions != null);
+  // The programme's posts: fellows still in it (a friend of the team's posts and a removed fellow's aren't in its
+  // numbers), as the server counts the goal.
+  const posts = D.fellows.filter((f) => !f.friend && f.status !== "removed").flatMap((f) => f.posts).filter((p) => p.status === "posted" && p.impressions != null);
   const n = (k: string) => posts.filter((p) => p.verdict?.level === k).length;
   const avg = (k: Kind) => { const ps = posts.filter((p) => p.kind === k); return ps.length ? Math.round(ps.reduce((s, p) => s + (p.impressions ?? 0), 0) / ps.length) : null; };
   const sj = avg("studojo"), ps = avg("personal");
@@ -820,25 +842,36 @@ function Results({ D, act }: { D: Desk; act: (b: Record<string, unknown>, done?:
         <h2 className="card-title">Lessons Claude follows</h2>
         <p className="card-sub"><b>What this is:</b> the writing rules Claude follows for every fellow's posts. Claude reads this list before it writes anything. Once posts have their numbers, Claude adds what worked and what didn't, and what your edits taught it (for example, "posts that open with a real moment get more impressions"). It stays empty until posts have results. You can edit or delete any line, and Claude follows whatever is here.</p>
         <div style={{ marginTop: 10 }}>
-          <NotesBox saved={D.playbook.text} label="Lessons for every fellow" placeholder="Nothing yet. Claude adds lessons as results come in." meta={D.playbook.updatedAt ? `Last changed ${fmt(istDay(D.playbook.updatedAt))} by ${D.playbook.by === "claude" ? "Claude" : D.playbook.by || "the team"}` : ""}
-            onSave={(text) => act({ intent: "playbook", text }, "Lessons saved")} />
+          <NotesBox saved={D.playbook.text} version={D.playbook.version} label="Lessons for every fellow" placeholder="Nothing yet. Claude adds lessons as results come in." meta={D.playbook.updatedAt ? `Last changed ${fmt(istDay(D.playbook.updatedAt))} by ${D.playbook.by === "claude" ? "Claude" : D.playbook.by || "the team"}` : ""}
+            onSave={(text, version) => act({ intent: "playbook", text, version }, "Lessons saved")} />
         </div>
       </div>
     </section>
   );
 }
 
-function NotesBox({ saved, label, placeholder, meta, onSave }: { saved: string; label: string; placeholder: string; meta?: string; onSave: (t: string) => Promise<unknown> }) {
+// Notes Claude also writes to (it appends to a fellow's notes and keeps the lessons up to date). A save carries the
+// version the box started from, and the server refuses it if the text changed since, instead of wiping what Claude
+// added (audit, 12 Dec 2026). While nothing is typed, the box takes the newer text as it comes.
+function NotesBox({ saved, version, label, placeholder, meta, onSave }: { saved: string; version: string; label: string; placeholder: string; meta?: string; onSave: (t: string, version: string) => Promise<unknown> }) {
   const [text, setText] = useState(saved);
   const [busy, setBusy] = useState(false);
   const last = useRef(saved);
-  useEffect(() => { if (saved !== last.current) { if (text === last.current) setText(saved); last.current = saved; } }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
+  const base = useRef(version); // the version of the text the box started from
+  useEffect(() => {
+    if (saved === last.current) return;
+    // Untouched, or saved just now (the server trims): take the new text and its version.
+    if (text.trim() === last.current.trim() || text.trim() === saved.trim()) { setText(saved); base.current = version; }
+    last.current = saved;
+  }, [saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = text.trim() !== (saved || "").trim();
+  const moved = dirty && base.current !== version;
   return (
     <div className="field">
       <textarea className="input" aria-label={label} placeholder={placeholder} rows={6} value={text} onChange={(e) => setText(e.target.value)} style={{ fieldSizing: "content", minHeight: 120 } as React.CSSProperties} />
+      {moved ? <p className="note note-warn"><Icon id="alert" /><span>This changed since you started editing (Claude added to it, or someone else saved it), so saving is refused. Copy what you typed, then <button className="btn-link" type="button" onClick={() => { setText(saved); base.current = version; }}>load the new text</button> and add it again.</span></p> : null}
       <div className="text-meta"><span className="cnt">{dirty ? <span className="dirty">Unsaved changes</span> : meta}</span>
-        <button className="btn btn-primary btn-sm" type="button" disabled={!dirty || busy} onClick={async () => { setBusy(true); await onSave(text); setBusy(false); }}><Icon id="check" />Save</button></div>
+        <button className="btn btn-primary btn-sm" type="button" disabled={!dirty || busy} onClick={async () => { setBusy(true); await onSave(text, base.current); setBusy(false); }}><Icon id="check" />Save</button></div>
     </div>
   );
 }
@@ -855,6 +888,8 @@ function PlanBox({ f, rules, creatorApi }: { f: Fellow; rules: Rules; creatorApi
   const [studojo, setStudojo] = useState(own?.studojoPerWeek ?? base.studojo);
   const [busy, setBusy] = useState(false);
   const line = (n: number, s: number) => `${n} a week: ${s === 0 ? `${n === 1 ? "their own story" : "all their own stories"}, no Studojo posts` : `${s} Studojo and ${n - s} their own`}`;
+  // One post a posting day, so a plan has at most as many posts as the week has posting days (the server holds to it too).
+  const most = Math.max(1, Math.min(7, rules.postingDays.length || 5));
   const save = async (plan: { postsPerWeek: number; studojoPerWeek: number } | null) => {
     setBusy(true);
     const r = await creatorApi("/api/ugc-creators", { intent: "set-plan", id: f.id, postsPerWeek: plan?.postsPerWeek ?? null, studojoPerWeek: plan?.studojoPerWeek ?? 0 },
@@ -871,7 +906,7 @@ function PlanBox({ f, rules, creatorApi }: { f: Fellow; rules: Rules; creatorApi
           {f.plan ? <> · <button className="btn-link" type="button" disabled={busy} onClick={() => save(null)}>Use the programme's</button></> : null}</p>
       ) : (
         <div className="numrow">
-          <div className="field"><label htmlFor="plan-n">Posts a week</label><input className="input" id="plan-n" inputMode="numeric" value={posts} onChange={(e) => { const n = Math.max(1, Math.min(7, Number(e.target.value) || 1)); setPosts(n); if (studojo > n) setStudojo(n); }} /></div>
+          <div className="field"><label htmlFor="plan-n">Posts a week</label><input className="input" id="plan-n" inputMode="numeric" value={posts} onChange={(e) => { const n = Math.max(1, Math.min(most, Number(e.target.value) || 1)); setPosts(n); if (studojo > n) setStudojo(n); }} /><p className="hint">At most {most}: one a posting day ({rules.postingDays.join(", ")}).</p></div>
           {f.friend ? null : <div className="field"><label htmlFor="plan-s">Of them, Studojo posts</label><input className="input" id="plan-s" inputMode="numeric" value={studojo} onChange={(e) => setStudojo(Math.max(0, Math.min(posts, Number(e.target.value) || 0)))} /></div>}
           <div className="stack-actions"><button className="btn btn-primary btn-sm" type="button" disabled={busy} onClick={() => save({ postsPerWeek: posts, studojoPerWeek: f.friend ? 0 : studojo })}><Icon id="check" />Save plan</button>
             <button className="btn btn-quiet btn-sm" type="button" onClick={() => setEdit(false)}>Cancel</button></div>
@@ -971,17 +1006,27 @@ function FellowView({ f, D, act, creatorApi, setDrawer, nudge, copyPlan, toast }
               </div>
             );
           })}
+          {/* The queue retires old missed personal posts beyond a two-week backlog: off their page and out of every count. */}
+          {f.retired?.length ? (
+            <details className="more" style={{ marginTop: 8 }}><summary>Retired (backlog): {plural(f.retired.length, "post")}</summary>
+              {f.retired.map((p) => (
+                <div className="prow" key={`r${p.id}`}><span className="dt">{dow(p.planned ?? p.due)} {fmt(p.planned ?? p.due)}</span>
+                  <span className="tt"><b>{p.title}</b><small>{[p.kind === "studojo" ? "Studojo" : "Their story", p.status === "retired" ? `retired${p.review?.retired?.at ? ` ${fmt(istDay(p.review.retired.at))}` : ""}${p.review?.retired?.why ? ` (${p.review.retired.why})` : ""}` : p.status].join(" · ")}</small></span>
+                  <span className="slot s-paused"><span className="st"><Icon id="pause" />{p.status === "retired" ? "Retired (backlog)" : p.status}</span></span></div>
+              ))}
+            </details>
+          ) : null}
         </section>
 
         <section aria-labelledby="wa-h"><div className="sec-h"><h3 id="wa-h">LinkedIn analytics</h3><span>Uploaded by {f.first} each week</span></div>
           <WeeklyAnalytics weeks={extras?.weeks ?? null} f={f} /></section>
         <section aria-labelledby="ab-h"><div className="sec-h"><h3 id="ab-h">About them</h3><span>Notes from your calls. Claude reads these before writing</span></div>
-          <NotesBox saved={f.teamNotes} label={`About ${f.name}`} placeholder="Their goals, the roles they want, what they've done, how they talk, anything to avoid."
-            onSave={(text) => act({ intent: "notes", id: f.id, teamNotes: text }, "Notes saved")} />
+          <NotesBox key={`notes-${f.id}`} saved={f.teamNotes} version={f.teamNotesVersion} label={`About ${f.name}`} placeholder="Their goals, the roles they want, what they've done, how they talk, anything to avoid."
+            onSave={(text, version) => act({ intent: "notes", id: f.id, teamNotes: text, teamNotesVersion: version }, "Notes saved")} />
           {extras?.applicationNotes ? <details className="more" style={{ marginTop: 8 }}><summary>Notes from when they applied</summary><p className="post-text" style={{ marginTop: 8 }}>{extras.applicationNotes}</p></details> : null}</section>
         <section aria-labelledby="ww-h"><div className="sec-h"><h3 id="ww-h">What works for them</h3><span>Claude keeps this up to date from results</span></div>
-          <NotesBox saved={f.learnings} label={`What works for ${f.name}`} placeholder="Nothing yet. Claude fills this in once their posts have numbers."
-            onSave={(text) => act({ intent: "notes", id: f.id, learnings: text }, "Saved")} /></section>
+          <NotesBox key={`learnings-${f.id}`} saved={f.learnings} version={f.learningsVersion} label={`What works for ${f.name}`} placeholder="Nothing yet. Claude fills this in once their posts have numbers."
+            onSave={(text, version) => act({ intent: "notes", id: f.id, learnings: text, learningsVersion: version }, "Saved")} /></section>
         <section aria-labelledby="st-h"><div className="sec-h"><h3 id="st-h">Stories</h3><span>{plural(f.stories, "story", "stories")} shared</span></div>
           {extras?.stories.length ? extras.stories.map((st) => <div className="storyb" key={st.id}><p className="m">{st.spoken ? "Spoken" : "Typed"} · {dow(istDay(st.createdAt))} {fmt(istDay(st.createdAt))}{st.prompt ? ` · ${st.prompt}` : ""}</p><p className="q">{st.text}</p></div>)
             : <div className="storyb"><p className="m">{f.stories ? "Loading…" : `${f.first} hasn't shared a story yet. Their page asks them about their experiences.`}</p></div>}
@@ -1139,7 +1184,7 @@ function WeeklyAnalytics({ weeks, f }: { weeks: AnalyticsWeek[] | null; f: Fello
 }
 
 // ---------------------------------------------------------------- review drawer: Claude's drafts for one fellow
-function ReviewView({ f, D, act, setDrawer, draftId }: { f: Fellow; D: Desk; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null>; setDrawer: (d: DrawerState | null) => void; draftId?: number }) {
+function ReviewView({ f, D, act, setDrawer, draftId, toast }: { f: Fellow; D: Desk; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null>; setDrawer: (d: DrawerState | null) => void; draftId?: number; toast: (m: string) => void }) {
   const [confirmAll, setConfirmAll] = useState(false);
   const all = f.drafts.slice().sort((a, b) => a.due.localeCompare(b.due) || a.id - b.id);
   const shown = draftId ? all.filter((d) => d.id === draftId) : all;
@@ -1156,10 +1201,19 @@ function ReviewView({ f, D, act, setDrawer, draftId }: { f: Fellow; D: Desk; act
         </div>
         {!draftId && ready.length > 1 ? (confirmAll
           ? <div className="confirm" role="alert"><p><b>Approve all {ready.length}?</b> They go to {f.first}'s page now, on their due days.</p><div className="actions">
-              <button className="btn btn-primary" type="button" onClick={async () => { setConfirmAll(false); const d = await act({ intent: "approve-all", id: f.id }); if (d) setDrawer({ mode: "fellow", id: f.id }); }}><Icon id="check" />Approve all {ready.length}</button>
+              <button className="btn btn-primary" type="button" onClick={async () => {
+                setConfirmAll(false);
+                // Only the drafts shown here, as they are now: the server skips any that came in or changed since, and
+                // any that fail the checks one Approve makes, and says which.
+                const d = (await act({ intent: "approve-all", id: f.id, seen: ready.map((x) => ({ id: x.id, version: x.updatedAt })) })) as (Desk & { approved?: number; skipped?: { title: string; why: string }[] }) | null;
+                if (!d) return;
+                const skipped = d.skipped ?? [];
+                toast(`Approved ${plural(d.approved ?? 0, "draft")}.${skipped.length ? ` Left ${skipped.length} in review: ${skipped.map((x) => `"${x.title}" (${x.why})`).join("; ")}` : ""}`);
+                if (!skipped.length) setDrawer({ mode: "fellow", id: f.id });
+              }}><Icon id="check" />Approve all {ready.length}</button>
               <button className="btn btn-quiet" type="button" onClick={() => setConfirmAll(false)}>Cancel</button></div></div>
           : <div><button className="btn btn-outline" type="button" onClick={() => setConfirmAll(true)}><Icon id="check" />Approve all {ready.length}</button></div>) : null}
-        {shown.length ? <div>{shown.map((d) => <DraftCard key={d.id} d={d} f={f} today={D.today} act={act} />)}</div>
+        {shown.length ? <div>{shown.map((d) => <DraftCard key={d.id} d={d} f={f} today={D.today} postingDays={D.rules.postingDays} act={act} />)}</div>
           : <div className="empty"><b>Nothing left to review</b>{draftId ? "That draft was approved or removed." : `${f.first} has no drafts waiting.`}</div>}
         {draftId && all.length > 1 ? <button className="btn btn-quiet" type="button" onClick={() => setDrawer({ mode: "review", id: f.id })}>See all {all.length} of {f.first}'s drafts</button> : null}
       </div>
@@ -1167,7 +1221,7 @@ function ReviewView({ f, D, act, setDrawer, draftId }: { f: Fellow; D: Desk; act
   );
 }
 
-function DraftCard({ d, f, today, act }: { d: Draft; f: Fellow; today: string; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null> }) {
+function DraftCard({ d, f, today, postingDays, act }: { d: Draft; f: Fellow; today: string; postingDays: string[]; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null> }) {
   const [title, setTitle] = useState(d.title);
   const [body, setBody] = useState(d.body);
   const [kind, setKind] = useState<Kind>(d.kind);
@@ -1176,13 +1230,20 @@ function DraftCard({ d, f, today, act }: { d: Draft; f: Fellow; today: string; a
   const [busy, setBusy] = useState(false);
   const [back, setBack] = useState<string | null>(null);
   const [confirmRm, setConfirmRm] = useState(false);
-  // Take the server's newer copy (Claude revised it) unless the team is mid-edit.
+  // Take the server's newer copy (Claude revised it, the queue moved it) unless the team is mid-edit. `base` is the
+  // version the form holds: Approve, Save edits and Send back carry it, and the server refuses them if the draft
+  // changed since, instead of putting this copy over the newer one (audit, 12 Dec 2026).
   const seen = useRef(d.updatedAt);
+  const base = useRef(d.updatedAt);
   const dirty = title.trim() !== d.title || body.trim() !== d.body.trim() || kind !== d.kind || due !== d.due || photoIdea.trim() !== d.photoIdea;
+  const loadNew = () => { setTitle(d.title); setBody(d.body); setKind(d.kind); setDue(d.due); setPhotoIdea(d.photoIdea); base.current = d.updatedAt; };
   useEffect(() => {
-    if (d.updatedAt !== seen.current) { seen.current = d.updatedAt; if (!dirty) { setTitle(d.title); setBody(d.body); setKind(d.kind); setDue(d.due); setPhotoIdea(d.photoIdea); } }
+    if (d.updatedAt !== seen.current) { seen.current = d.updatedAt; if (!dirty) loadNew(); }
   }, [d.updatedAt]); // eslint-disable-line react-hooks/exhaustive-deps
-  const edits = { title: title.trim(), body: body.trim(), kind, due, photoIdea: photoIdea.trim() };
+  // Untouched, the form is the draft as it is now; edited, it's the version the edits began from.
+  const changed = dirty && base.current !== d.updatedAt;
+  const edits = { title: title.trim(), body: body.trim(), kind, due, photoIdea: photoIdea.trim(), version: dirty ? base.current : d.updatedAt };
+  const offDay = !!due && !postingDays.includes(DOW[day(due).getUTCDay()]);
   const run = async (b: Record<string, unknown>, done: string) => { setBusy(true); const r = await act({ id: d.id, ...b }, done); setBusy(false); return r; };
   const byClaude = d.versions.filter((v) => v.by === "claude").length;
   const lastV = d.versions[d.versions.length - 1];
@@ -1195,6 +1256,8 @@ function DraftCard({ d, f, today, act }: { d: Draft; f: Fellow; today: string; a
         <input className="input" type="date" aria-label="Due date" value={due} min={today} onChange={(e) => setDue(e.target.value)} />
         <span className="ver">{ver}</span>
       </div>
+      {changed ? <p className="note note-warn"><Icon id="alert" /><span><b>This draft changed since you started editing</b> (Claude revised it, the queue moved it, or someone else saved it), so your edits can't be saved over it. Copy what you need, then <button className="btn-link" type="button" onClick={loadNew}>load the new version</button>.</span></p> : null}
+      {offDay ? <p className="note note-warn"><Icon id="alert" /><span>Fellows post on {postingDays.join(", ")}: pick one of those days.</span></p> : null}
       {d.status === "changes" ? <p className="note note-warn"><Icon id="alert" /><span><b>Waiting for Claude.</b> Sent back {open.length ? fmt(istDay(open[open.length - 1].t)) : ""}. It stays off {f.first}'s page until it's approved.</span></p> : null}
       <input className="input" aria-label="Title" value={title} maxLength={140} onChange={(e) => setTitle(e.target.value)} style={{ fontWeight: 650 }} />
       <textarea className="input dbody" aria-label="Post text" value={body} onChange={(e) => setBody(e.target.value)} />
@@ -1248,6 +1311,8 @@ function PostEditor({ D, state, byId, act, upload, creatorApi, setDrawer, postDa
   const [confirm, setConfirm] = useState<"delete" | "block" | null>(null);
   const [blockWhy, setBlockWhy] = useState("");
   const [url, setUrl] = useState(existing?.url ?? "");
+  // The post as the form opened it: a save is refused if it changed since (the queue moved it, someone else saved).
+  const [baseVersion] = useState(existing?.version ?? null);
   const [nums, setNums] = useState({ impressions: existing?.impressions ?? "", reactions: existing?.reactions ?? "", comments: existing?.comments ?? "" } as Record<string, string | number>);
   useEffect(() => { if (f && !date && !existing) setDate(freeDays(1)[0] ?? ""); }, [fid]); // eslint-disable-line react-hooks/exhaustive-deps
   const backTo = () => (state.from === "fellow" && f ? setDrawer({ mode: "fellow", id: f.id }) : setDrawer(null));
@@ -1288,7 +1353,7 @@ function PostEditor({ D, state, byId, act, upload, creatorApi, setDrawer, postDa
     if (title.trim().length < 2) return setErr("Give the post a short title.");
     if (text.trim().length < 20) return setErr("Write the post text.");
     setBusy(true);
-    const body = existing ? { intent: "update-post", postId: existing.id, title: title.trim(), body: text.trim(), kind, dueDate: date } : { intent: "add-post", title: title.trim(), body: text.trim(), kind, dueDate: date };
+    const body = existing ? { intent: "update-post", postId: existing.id, title: title.trim(), body: text.trim(), kind, dueDate: date, version: baseVersion } : { intent: "add-post", title: title.trim(), body: text.trim(), kind, dueDate: date };
     const ok = await creatorApi(`/api/ugc-creators/${f.id}`, body, `${existing ? "Saved" : "Added"}: ${dow(date)} ${fmt(date)} for ${f.first}. It's on their page now.`);
     setBusy(false);
     if (ok) backTo();
@@ -1334,8 +1399,9 @@ function PostEditor({ D, state, byId, act, upload, creatorApi, setDrawer, postDa
         <section className="compose" aria-label="More">
           <div className="sec-h"><h3>More</h3><span>{existing.copiedAt ? `${f!.first} copied it ${fmt(istDay(existing.copiedAt))}` : "Not copied yet"}</span></div>
           <div className="actions">
-            {existing.status !== "blocked" ? <button className="btn btn-line btn-sm" type="button" onClick={async () => { await act({ intent: "record", id: existing.id, posted: true, url }, `Marked as posted for ${f!.first}.`); }}><Icon id="check" />Mark as posted</button> : null}
-            {existing.status !== "blocked" && confirm !== "block" ? <button className="btn btn-line btn-sm" type="button" onClick={() => { setBlockWhy(""); setConfirm("block"); }}><Icon id="pause" />Block</button> : null}
+            {/* Not while their own version waits for the team: their page keeps the post locked till then (the server refuses it too). */}
+            {existing.status === "ready" && !existing.fellowVersion ? <button className="btn btn-line btn-sm" type="button" onClick={async () => { await act({ intent: "record", id: existing.id, posted: true, url }, `Marked as posted for ${f!.first}.`); }}><Icon id="check" />Mark as posted</button> : null}
+            {existing.status === "ready" && confirm !== "block" ? <button className="btn btn-line btn-sm" type="button" onClick={() => { setBlockWhy(""); setConfirm("block"); }}><Icon id="pause" />Block</button> : null}
             {confirm === "delete" ? <span className="inline-confirm">Delete this post?<button className="btn btn-primary btn-sm" type="button" onClick={async () => { const r = await creatorApi(`/api/ugc-creators/${f!.id}`, { intent: "delete-post", postId: existing.id }, "Post deleted."); if (r) backTo(); }}><Icon id="trash" />Delete</button><button className="btn btn-quiet btn-sm" type="button" onClick={() => setConfirm(null)}>Keep</button></span>
               : <button className="btn btn-quiet btn-sm" type="button" onClick={() => setConfirm("delete")}><Icon id="trash" />Delete</button>}
           </div>
@@ -1349,6 +1415,7 @@ function PostEditor({ D, state, byId, act, upload, creatorApi, setDrawer, postDa
                 <button className="btn btn-quiet btn-sm" type="button" onClick={() => setConfirm(null)}>Cancel</button></div>
             </div>
           ) : null}
+          {existing.fellowVersion ? <p className="hint">Approve {f!.first}'s own version or keep the original (above) before marking it posted.</p> : null}
           {existing.review && existing.review.claudeBody != null ? <p className="hint">Written by Claude{existing.review.editedByTeam ? ", edited by the team," : ""} and approved by {existing.review.approvedBy?.split("@")[0] ?? "the team"} on {fmt(istDay(existing.review.approvedAt))}.</p> : null}
         </section>
       ) : null}
@@ -1364,7 +1431,9 @@ function VersionBox({ p, first, act }: { p: Post; first: string; act: (b: Record
   const [keep, setKeep] = useState(false);
   const [reply, setReply] = useState("");
   const [busy, setBusy] = useState(false);
-  const run = async (b: Record<string, unknown>, done: string) => { setBusy(true); await act(b, done); setBusy(false); };
+  // The version this box opened with: approving or keeping the original is refused if they sent a newer one since.
+  const [seenAt] = useState(p.fellowVersion!.at);
+  const run = async (b: Record<string, unknown>, done: string) => { setBusy(true); await act({ ...b, seenAt }, done); setBusy(false); };
   return (
     <section className="compose" aria-label={`${first}'s own version`}>
       <div className="sec-h"><h3>{first}'s own version</h3><span>sent {fmt(istDay(p.fellowVersion!.at))}</span></div>
