@@ -2,6 +2,8 @@ import type { Route } from "./+types/api.ugc-creators.$id";
 import { requireAdmin } from "~/lib/auth-helper.server";
 import db from "~/lib/db.server";
 import { sql } from "drizzle-orm";
+import { POST_MAX, notPostingDay, onPostingDay, postVersion, sameVersion } from "~/lib/fellowship-desk";
+import { programmeRules } from "~/lib/fellowship.server";
 import {
   MILESTONES,
   creatorStats,
@@ -13,7 +15,9 @@ import {
 // One creator (/ugc-creators/:id): their details, posts, stories and
 // connections. POST is how the team writes their posts: add, edit or delete
 // a post that hasn't gone out yet. Posted posts are the creator's record and
-// are never changed here.
+// are never changed here. A post goes on a posting day (rules.postingDays) and
+// is at most LinkedIn's 3,000 characters; an edit carries the version the
+// editor opened and is refused when the post changed since (audit, 12 Dec 2026).
 
 const KINDS = ["personal", "studojo"] as const;
 const unauthorized = () => Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -30,16 +34,18 @@ function validDate(v: unknown): string | null {
   return Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== v ? null : v;
 }
 
-/** The post fields the team writes, validated. */
-function postFields(body: Record<string, unknown>) {
+/** The post fields the team writes, validated. Text over LinkedIn's limit is refused, never cut. */
+function postFields(body: Record<string, unknown>, postingDays: unknown) {
   const title = text(body.title, 200);
-  const postBody = text(body.body, 5000);
+  const postBody = typeof body.body === "string" ? body.body.replace(/\r\n?/g, "\n").trim() : "";
   const kind = (KINDS as readonly string[]).includes(String(body.kind)) ? String(body.kind) : null;
   const dueDate = validDate(body.dueDate);
   if (title.length < 2) return { error: "Give the post a short title." };
   if (postBody.length < 20) return { error: "The post text is too short." };
+  if (postBody.length > POST_MAX) return { error: `The post is ${postBody.length.toLocaleString("en-US")} characters. LinkedIn allows ${POST_MAX.toLocaleString("en-US")}.` };
   if (!kind) return { error: "Pick whether it's their story or a Studojo post." };
   if (!dueDate) return { error: "Pick a due date." };
+  if (!onPostingDay(dueDate, postingDays)) return { error: notPostingDay(dueDate, postingDays) };
   // The partnership line on Studojo posts is optional (the team's decision, 4 Nov 2026).
   return { title, body: postBody, kind, dueDate };
 }
@@ -97,8 +103,9 @@ export async function action({ request, params }: Route.ActionArgs) {
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return Response.json({ error: "Invalid JSON" }, { status: 400 });
 
+  const postingDays = (await programmeRules()).postingDays;
   if (body.intent === "add-post") {
-    const f = postFields(body);
+    const f = postFields(body, postingDays);
     if ("error" in f) return Response.json({ error: f.error }, { status: 400 });
     if (friend && f.kind === "studojo") return friendOnly();
     await db.execute(sql`
@@ -108,25 +115,37 @@ export async function action({ request, params }: Route.ActionArgs) {
   } else if (body.intent === "update-post" || body.intent === "delete-post") {
     const postId = parseId(body.postId);
     if (!postId) return Response.json({ error: "Invalid post" }, { status: 400 });
-    const post = (await db.execute(sql`
-      SELECT status FROM ugc_creator_posts WHERE id = ${postId} AND creator_id = ${id}
-    `)).rows[0] as { status: string } | undefined;
-    if (!post) return Response.json({ error: "Post not found" }, { status: 404 });
-    if (post.status === "posted") {
-      return Response.json({ error: "This post is already live on LinkedIn, so it can't be changed here." }, { status: 409 });
-    }
-    if (body.intent === "delete-post") {
-      await db.execute(sql`DELETE FROM ugc_creator_posts WHERE id = ${postId} AND creator_id = ${id} AND status <> 'posted'`);
-    } else {
-      const f = postFields(body);
-      if ("error" in f) return Response.json({ error: f.error }, { status: 400 });
-      if (friend && f.kind === "studojo") return friendOnly();
-      await db.execute(sql`
+    const f = body.intent === "update-post" ? postFields(body, postingDays) : null;
+    if (f && "error" in f) return Response.json({ error: f.error }, { status: 400 });
+    if (f && friend && f.kind === "studojo") return friendOnly();
+    // Under the fellow's lock, the one every change to their posts takes (the queue, the review flow), so the check
+    // and the change can't be split by another write.
+    const refused = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM ugc_creators WHERE id = ${id} FOR UPDATE`);
+      const post = (await tx.execute(sql`
+        SELECT status, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due FROM ugc_creator_posts WHERE id = ${postId} AND creator_id = ${id}
+      `)).rows[0] as { status: string; title: string; body: string; kind: string; due: string } | undefined;
+      if (!post) return { error: "Post not found", status: 404 };
+      if (post.status === "posted") return { error: "This post is already live on LinkedIn, so it can't be changed here.", status: 409 };
+      if (body.intent === "delete-post") {
+        await tx.execute(sql`DELETE FROM ugc_creator_posts WHERE id = ${postId} AND creator_id = ${id} AND status <> 'posted'`);
+        return null;
+      }
+      // Only a post on the fellow's page is edited here: never a retired one (or any other status) as if it were ready.
+      if (post.status !== "ready" && post.status !== "blocked") return { error: "This post was retired from the backlog, so it isn't on their page and can't be changed here.", status: 409 };
+      if (!sameVersion(body.version, postVersion(post))) {
+        return { error: "This post changed since you opened it (the queue moved it, or someone else saved it). Reload the page to see it, then make your change again.", status: 409 };
+      }
+      // New text means "copied" no longer describes what's on their page.
+      await tx.execute(sql`
         UPDATE ugc_creator_posts
-        SET title = ${f.title}, body = ${f.body}, kind = ${f.kind}, due_date = ${f.dueDate}::date, updated_at = NOW()
-        WHERE id = ${postId} AND creator_id = ${id} AND status <> 'posted'
+        SET title = ${f!.title}, body = ${f!.body}, kind = ${f!.kind}, due_date = ${f!.dueDate}::date,
+            copied_at = CASE WHEN body IS DISTINCT FROM ${f!.body}::text THEN NULL ELSE copied_at END, updated_at = NOW()
+        WHERE id = ${postId} AND creator_id = ${id} AND status IN ('ready', 'blocked')
       `);
-    }
+      return null;
+    });
+    if (refused) return Response.json({ error: refused.error }, { status: refused.status });
   } else {
     return Response.json({ error: "Unknown intent" }, { status: 400 });
   }

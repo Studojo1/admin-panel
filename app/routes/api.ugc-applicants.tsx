@@ -584,11 +584,17 @@ export async function action({ request }: Route.ActionArgs) {
       if (!app) return { notFound: true as const };
       const fellow = (await tx.execute(sql`SELECT 1 FROM ugc_creators WHERE application_id = ${id} AND status <> 'removed'`)).rows.length > 0;
       if (fellow) return { fellow: true as const };
+      // "In the fellowship" means a fellow page exists: only Make fellow sets it, as it makes (or brings back) the
+      // page in the same step (audit, 12 Dec 2026: the status could be picked here with no page behind it).
+      if (status === "selected") return { needsPage: true as const };
       const updated = await tx.execute(sql`UPDATE ugc_applications SET status = ${status} WHERE id = ${id} RETURNING id, status`);
       return { row: updated.rows[0] };
     });
     if (outcome.fellow) {
       return Response.json({ error: "They're a fellow with a live page, so they stay In the fellowship. Remove their fellow page first." }, { status: 409 });
+    }
+    if (outcome.needsPage) {
+      return Response.json({ error: "In the fellowship means they have a fellow page. Open their row and press Make fellow: it makes the page and sets this." }, { status: 409 });
     }
     if (!outcome.row) return Response.json({ error: "Applicant not found" }, { status: 404 });
     // Fresh counts, so the header stays right without reloading every row.

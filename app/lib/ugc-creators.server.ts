@@ -1,6 +1,7 @@
 import { randomBytes, randomInt } from "node:crypto";
 import db from "~/lib/db.server";
 import { sql } from "drizzle-orm";
+import { MILESTONES } from "./fellowship-desk";
 
 // Fellows of the Studojo Growth Fellowship (the LinkedIn UGC programme):
 // applicants the team has taken on. The team's admin writes and approves their
@@ -316,65 +317,12 @@ export function studentLink(slug: string | null | undefined): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Programme rules. Weeks run Wednesday to Tuesday, India time. A post belongs to
-// the week of its due date. A week is complete when it has posts and every one
-// of them is posted. The run is the complete weeks in a row counting back from
-// last week, plus this week once it is complete (an unfinished current week
-// does not break the run yet).
+// Programme rules. Weeks run Wednesday to Tuesday, India time. The dates, the milestones and how a fellow's weeks
+// count (creatorStats) live in fellowship-desk.ts, which has no database, so its tests run the same code.
 // ---------------------------------------------------------------------------
 
-const IST_DATE = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" });
-const DAY = 86400000;
-
-/** "YYYY-MM-DD" for a moment, in India time. */
-export function istDate(t: Date | string | number = new Date()): string {
-  return IST_DATE.format(new Date(t));
-}
-
-/** The Wednesday of the week a "YYYY-MM-DD" date falls in: weeks run Wednesday to Tuesday (the founder, 5 Nov 2026). */
-export function weekOf(day: string): string {
-  const [y, m, d] = day.slice(0, 10).split("-").map(Number);
-  const t = Date.UTC(y, m - 1, d);
-  const dow = (new Date(t).getUTCDay() + 4) % 7; // Wednesday = 0
-  return new Date(t - dow * DAY).toISOString().slice(0, 10);
-}
-
-export function addDays(day: string, n: number): string {
-  const [y, m, d] = day.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d) + n * DAY).toISOString().slice(0, 10);
-}
-
-export interface PostRow {
-  id: number;
-  creator_id: number;
-  title: string;
-  body: string;
-  kind: string;
-  due_date: string;
-  /** The day it was first meant for, when it has moved up the calendar since; weeks are counted by it. */
-  planned_due?: string | Date | null;
-  /** 'ready' (approved, on their page), 'posted', or 'blocked' (taken back by the team). */
-  status: string;
-  copied_at: string | null;
-  own_line: string | null;
-  posted_at: string | null;
-  post_url: string | null;
-  impressions: number | null;
-  reactions: number | null;
-  comments: number | null;
-  screenshot_url: string | null;
-  metrics_at: string | null;
-  created_by: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-// The founder (4 Nov 2026): no 2-week certificate, and the 12-week milestone is a hiring opportunity for top performers.
-export const MILESTONES = [
-  { id: "month", weeks: 4, name: "1-month fellowship certificate", detail: "A certificate for your first month in the Studojo Growth Fellowship." },
-  { id: "outreach", weeks: 8, name: "The new outreach tool", detail: "Exclusive access to Studojo's new outreach tool." },
-  { id: "long", weeks: 12, name: "Hiring opportunity for top performers", detail: "Top performers are considered for roles at Studojo or referred to people hiring in our network." },
-] as const;
+export { addDays, creatorStats, istDate, MILESTONES, weekOf } from "./fellowship-desk";
+export type { CreatorStats, PostRow } from "./fellowship-desk";
 
 export const HIRING_PIPELINE = {
   id: "pipeline",
@@ -404,82 +352,6 @@ export const PROGRAMME_RULES = {
   // The 12-week milestone is now the hiring opportunity, so there is no separate hiring step.
   hiringPipeline: null,
 };
-
-export interface CreatorStats {
-  thisWeek: { start: string; due: number; posted: number };
-  completedWeeks: number;
-  run: number;
-  postsPublished: number;
-  impressions: number;
-  /** Posted 7+ days ago and still without numbers. */
-  awaitingNumbers: number;
-  /** Posts due this week, none posted, and it is Wednesday or later. */
-  atRisk: boolean;
-  lastActivity: string | null;
-  nextMilestone: { id: string; name: string; weeksToGo: number } | null;
-  milestonesReached: string[];
-}
-
-// db.execute (drizzle) hands DATE and TIMESTAMPTZ back as text, but plain pg
-// hands back Date objects; accept both so the numbers never depend on the driver.
-const dayOf = (v: unknown): string => (v instanceof Date ? istDate(v) : String(v).slice(0, 10));
-const msOf = (v: unknown): number => (v instanceof Date ? v.getTime() : v ? new Date(String(v)).getTime() : NaN);
-
-export function creatorStats(allPosts: PostRow[], now: Date = new Date()): CreatorStats {
-  const today = istDate(now);
-  const thisWeek = weekOf(today);
-  // A 'blocked' post was taken back by the team after approval. It is not
-  // posted, and it is never the fellow's miss: it doesn't count as due, and a
-  // week whose posts are all blocked neither counts nor breaks the run.
-  const posts = allPosts.filter((p) => p.status !== "blocked");
-  // A post belongs to the week it was first meant for, even after it moved up the calendar.
-  const weekOfPost = (p: PostRow) => weekOf(dayOf(p.planned_due ?? p.due_date));
-  const blockedWeeks = new Set(allPosts.filter((p) => p.status === "blocked").map(weekOfPost));
-  const byWeek = new Map<string, PostRow[]>();
-  for (const p of posts) {
-    const w = weekOfPost(p);
-    if (!byWeek.has(w)) byWeek.set(w, []);
-    byWeek.get(w)!.push(p);
-  }
-  const complete = (w: string) => {
-    const ps = byWeek.get(w);
-    return Boolean(ps && ps.length && ps.every((p) => p.status === "posted"));
-  };
-  const onlyBlocked = (w: string) => !byWeek.has(w) && blockedWeeks.has(w);
-  let run = complete(thisWeek) ? 1 : 0;
-  for (let w = addDays(thisWeek, -7); (byWeek.has(w) && complete(w)) || onlyBlocked(w); w = addDays(w, -7)) {
-    if (!onlyBlocked(w)) run++;
-  }
-  const completedWeeks = [...byWeek.keys()].filter(complete).length;
-
-  const due = byWeek.get(thisWeek) ?? [];
-  const postedThisWeek = due.filter((p) => p.status === "posted").length;
-  const weekday = Math.round((Date.parse(today) - Date.parse(thisWeek)) / DAY);
-
-  const posted = posts.filter((p) => p.status === "posted");
-  const sevenDaysAgo = now.getTime() - 7 * DAY;
-  const activity = posts
-    .flatMap((p) => [p.copied_at, p.posted_at, p.metrics_at])
-    .map(msOf)
-    .filter((t) => Number.isFinite(t))
-    .sort((a, b) => a - b);
-
-  const next = MILESTONES.find((m) => completedWeeks < m.weeks) ?? null;
-  return {
-    thisWeek: { start: thisWeek, due: due.length, posted: postedThisWeek },
-    completedWeeks,
-    run,
-    postsPublished: posted.length,
-    impressions: posted.reduce((s, p) => s + (p.impressions ?? 0), 0),
-    awaitingNumbers: posted.filter((p) => p.impressions === null && p.posted_at && msOf(p.posted_at) < sevenDaysAgo).length,
-    atRisk: due.length > 0 && postedThisWeek === 0 && weekday >= 2,
-    // Postgres text timestamps ("2026-10-19 13:49:55+05:30") don't parse in
-    // every browser; hand the page an ISO string.
-    lastActivity: activity.length ? new Date(activity[activity.length - 1]).toISOString() : null,
-    nextMilestone: next ? { id: next.id, name: next.name, weeksToGo: next.weeks - completedWeeks } : null,
-    milestonesReached: MILESTONES.filter((m) => completedWeeks >= m.weeks).map((m) => m.id),
-  };
-}
 
 // Create the tables as soon as the server loads this module (at start-up in
 // production): the fellows' pages on studojo.com only read and write rows, so

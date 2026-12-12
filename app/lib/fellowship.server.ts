@@ -5,15 +5,45 @@ import { sql } from "drizzle-orm";
 import { numbersFromFiles, type FileWeek } from "./fellowship-files";
 import { startRollover } from "./fellowship-rollover.server";
 import {
-  HIRING_PIPELINE,
-  MILESTONES,
-  PROGRAMME_RULES,
+  POST_MAX,
   addDays,
-  ensureCreatorTables,
+  appendNote,
+  checkPosts,
+  dayNameOf,
+  emailHtml,
+  isDay,
+  isLivePost,
   istDate,
-  studentLink,
+  jsonOf,
+  mixLine,
+  missDays,
+  missedOn,
+  notPostingDay,
+  onPostingDay,
+  overlap,
+  pastDue,
+  planOf,
+  postVersion,
+  problemWith,
+  rulesFor,
+  runs,
+  sameVersion,
+  standing,
+  studojoPerWeek,
+  textVersion,
+  weekMix,
   weekOf,
-} from "~/lib/ugc-creators.server";
+  weekShort,
+  type CheckContext,
+  type FellowPlan,
+  type Move,
+} from "./fellowship-desk";
+import { HIRING_PIPELINE, PROGRAMME_RULES, ensureCreatorTables, studentLink } from "~/lib/ugc-creators.server";
+
+// The rules themselves live in fellowship-desk.ts (no database, so its tests run the same code); these were
+// always exported from here, and other modules import some of them from here.
+export { POST_MAX, emailHtml, overlap, planOf, problemWith, rulesFor, runs, standing, weekMix, weekShort } from "./fellowship-desk";
+export type { CheckContext, CheckOptions, FellowPlan, WeekMix } from "./fellowship-desk";
 
 // The Growth Fellowship's editorial desk: the calendar the team works from
 // (/fellowship-program/calendar) and the connection Vanshika's Claude Code uses to
@@ -24,10 +54,7 @@ import {
 // Dates: Postgres DATE values are read as text (to_char) so a due day never
 // shifts with the server's time zone. Timestamps go out as ISO strings.
 
-export const POST_MAX = 3000; // LinkedIn's limit for one post
-const PHOTO_IDEA_MIN = 12;
 const PHOTO_IDEA_MAX = 500;
-const SAME_POST = 0.5; // share of three-word runs that makes a post a repeat
 const REPEAT_WINDOW_DAYS = 60;
 const DAY = 86400000;
 
@@ -40,6 +67,10 @@ export interface Review {
   draftedAt: string; approvedAt: string; approvedBy: string | null; batch: string | null; angle: string;
   claudeTitle: string; claudeBody: string; editedByTeam: boolean; feedback: Feedback[]; versions: Version[];
   blocked?: Block | null; blocks?: Block[];
+  /** Each time the queue moved it up the calendar, and why (fellowship-rollover.server.ts); "missed" is a miss. */
+  moved?: Move[];
+  /** Set when the queue retired it (status 'retired': an old missed personal post beyond the two-week backlog). */
+  retired?: { at: string; why: string } | null;
   /** Photos the team added because the fellow had none (refs in photo_url). */
   teamPhotos?: string[];
   /** Each version the fellow wrote themselves, and what the team did with it. */
@@ -50,6 +81,8 @@ export interface FellowVersion { sentAt: string; text: string; before: string; d
 export interface Draft {
   id: number; creatorId: number; title: string; body: string; kind: Kind; due: string; angle: string; photoIdea: string;
   status: "review" | "changes"; batch: string | null; feedback: Feedback[]; versions: Version[]; createdAt: string; updatedAt: string;
+  /** The day it was first meant for, when the queue has moved it (ugc_creator_drafts.planned_due); approval carries it to the post. */
+  planned: string | null;
 }
 export interface Post {
   id: number; creatorId: number; title: string; body: string; kind: Kind; due: string; status: string;
@@ -66,6 +99,8 @@ export interface Post {
   fellowVersion: { text: string; at: string } | null; versionReply: string | null;
   /** Set when the impressions shown come from the fellow's LinkedIn file rather than typed in (fellowship-files.ts). */
   numbersFromFile?: { uploadedAt: string; periodEnd: string | null } | null;
+  /** What the team's post editor opened (postVersion: title, text, type, day); a save over a changed post is refused. */
+  version: string;
 }
 /** studojo.com's parse of a LinkedIn post analytics export (fellow-page side, 3 Nov 2026). */
 export interface PostAnalytics {
@@ -91,6 +126,8 @@ export interface Fellow {
   college: string | null; field: string | null; cohort: string | null; status: string; email: string | null;
   whatsapp: string | null; linkedin: string | null; joined: string; connectionsAtJoin: number | null;
   learnings: string; teamNotes: string; nudgedAt: string | null;
+  /** The versions of the notes and "what works" (textVersion), sent back with a save so it can't wipe what Claude added. */
+  teamNotesVersion: string; learningsVersion: string;
   /** The programme they're on when it isn't the fellowship itself ("Internship 2.0"); shown on their page and here. */
   programme: string | null;
   /** Their own posting plan, when the team set one (the founder, 15 Nov 2026); null means the programme's rule. */
@@ -103,23 +140,11 @@ export interface Fellow {
   /** Admin-only: taken on as a Growth intern / referred to someone hiring (set on the applicant profile). */
   internAt: string | null; referredAt: string | null;
 }
-/** A fellow's own weekly plan in place of the programme's: how many posts, and how many of them Studojo posts. */
-export interface FellowPlan { postsPerWeek: number; studojoPerWeek: number }
-export const planOf = (v: unknown): FellowPlan | null => {
-  const o = jsonOf<Record<string, unknown> | null>(v, null);
-  const posts = Number(o?.postsPerWeek), studojo = Number(o?.studojoPerWeek);
-  if (!Number.isInteger(posts) || posts < 1 || posts > 7 || !Number.isInteger(studojo) || studojo < 0 || studojo > posts) return null;
-  return { postsPerWeek: posts, studojoPerWeek: studojo };
-};
-/** The programme's rules with this fellow's own plan on top. A friend never gets Studojo posts, whatever the plan says. */
-export const rulesFor = <R extends { postsPerWeek: number }>(f: { plan: FellowPlan | null; friend?: boolean }, rules: R): R => {
-  const own = f.plan ? { ...rules, postsPerWeek: f.plan.postsPerWeek, studojoPerWeek: f.plan.studojoPerWeek } : rules;
-  return f.friend ? { ...own, studojoPerWeek: 0 } : own;
-};
 /** What Claude and the team are told about a friend (Fellow.friend). */
 export const FRIEND_NOTE = "A fellow marked friend isn't in the programme: personal posts only (no Studojo), no reminders, not counted in programme numbers. Write for them like a fellow otherwise.";
-const friendOnly = (name: string) => `${name} is a friend, not a fellow: personal posts only.`;
 export interface PostInput { title?: unknown; body?: unknown; kind?: unknown; due?: unknown; angle?: unknown; photoIdea?: unknown }
+/** The team's edit of a draft, with the version (the draft's updatedAt) the reviewer opened. */
+export interface TeamInput extends PostInput { version?: unknown }
 
 // Timestamps arrive as text from this app's db ("2026-10-29 08:47:00.12+00") or as Date objects; send ISO either way.
 const iso = (v: unknown): string | null => {
@@ -127,15 +152,8 @@ const iso = (v: unknown): string | null => {
   const d = v instanceof Date ? v : new Date(String(v).trim().replace(" ", "T").replace(/([+-]\d{2})$/, "$1:00"));
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 };
-const jsonOf = <T,>(v: unknown, fallback: T): T => {
-  if (v == null) return fallback;
-  if (typeof v === "string") { try { return JSON.parse(v) as T; } catch { return fallback; } }
-  return v as T;
-};
 const str = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\r\n?/g, "\n").trim().slice(0, max) : "");
 const firstName = (n: string) => n.trim().split(/\s+/)[0] || n;
-const isDay = (v: unknown): v is string =>
-  typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
 const newId = () => Math.random().toString(36).slice(2, 10);
 const nowIso = () => new Date().toISOString();
 
@@ -155,6 +173,7 @@ function toFellow(r: Record<string, unknown>): Fellow {
     linkedin: (r.linkedin_url as string) ?? null, joined: String(r.joined_day ?? ""),
     connectionsAtJoin: r.connections_at_join == null ? null : Number(r.connections_at_join),
     learnings: String(r.learnings ?? ""), teamNotes: String(r.team_notes ?? ""), nudgedAt: iso(r.nudged_at), plan: planOf(r.plan),
+    teamNotesVersion: textVersion(String(r.team_notes ?? "")), learningsVersion: textVersion(String(r.learnings ?? "")),
     friend: r.friend === true || r.friend === "t" || r.friend === "true",
     internAt: iso(r.intern_at), referredAt: iso(r.referred_at),
     programme: String(r.programme_label ?? "").trim() || null,
@@ -171,6 +190,7 @@ function toPost(r: Record<string, unknown>): Post {
     photoIdea: (r.photo_idea as string) || null, photos: proofRefs((r.photo_url as string) ?? null).filter(isPhotoRef), photoHelpAt: iso(r.photo_help_at),
     analytics: analyticsOf(r.analytics), analyticsFiles: proofRefs((r.analytics_url as string) ?? null).filter(isAnalyticsRef),
     fellowVersion: r.rewrite_body ? { text: String(r.rewrite_body), at: iso(r.rewrite_at) ?? "" } : null, versionReply: (r.rewrite_reply as string) || null,
+    version: postVersion({ title: String(r.title), body: String(r.body), kind: String(r.kind), due: String(r.due) }),
   };
 }
 function toDraft(r: Record<string, unknown>): Draft {
@@ -178,6 +198,7 @@ function toDraft(r: Record<string, unknown>): Draft {
     id: Number(r.id), creatorId: Number(r.creator_id), title: String(r.title), body: String(r.body), kind: r.kind === "studojo" ? "studojo" : "personal",
     due: String(r.due), angle: String(r.angle ?? ""), photoIdea: String(r.photo_idea ?? ""), status: r.status === "changes" ? "changes" : "review", batch: (r.batch as string) ?? null,
     feedback: jsonOf<Feedback[]>(r.feedback, []), versions: jsonOf<Version[]>(r.versions, []), createdAt: iso(r.created_at) ?? "", updatedAt: iso(r.updated_at) ?? "",
+    planned: isDay(String(r.planned_due ?? "").slice(0, 10)) ? String(r.planned_due).slice(0, 10) : null,
   };
 }
 
@@ -186,13 +207,9 @@ const FELLOW_COLS = sql`id, application_id, slug, full_name, email, whatsapp, li
 const POST_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, to_char(planned_due, 'YYYY-MM-DD') AS planned_due, status, copied_at, own_line, posted_at,
   post_url, impressions, reactions, comments, screenshot_url, metrics_at, review, insight, insight_at, created_at, created_by,
   photo_idea, photo_url, photo_help_at, analytics_url, analytics, rewrite_body, rewrite_at, rewrite_reply`;
-const DRAFT_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, angle, photo_idea, status, batch, feedback, versions, created_at, updated_at`;
-
-/** How many of a fellow's weekly posts are Studojo posts, when the team has set it (ugc_programme.rules.studojoPerWeek). */
-const studojoPerWeek = (rules: object): number | null => {
-  const n = Number((rules as Record<string, unknown>).studojoPerWeek);
-  return Number.isInteger(n) && n >= 0 ? n : null;
-};
+// planned_due is read through to_jsonb, so the drafts load the same before and after the queue's ensure step adds the column.
+const DRAFT_COLS = sql`id, creator_id, title, body, kind, to_char(due_date, 'YYYY-MM-DD') AS due, angle, photo_idea, status, batch, feedback, versions, created_at, updated_at,
+  to_jsonb(ugc_creator_drafts) ->> 'planned_due' AS planned_due`;
 
 export async function programmeRules(ex: Exec = db) {
   const r = (await ex.execute(sql`SELECT rules FROM ugc_programme WHERE id = 1`)).rows[0] as { rules?: typeof PROGRAMME_RULES } | undefined;
@@ -311,117 +328,18 @@ async function latestConnections(ex: Exec = db) {
 // Rules for every post Claude writes or the team edits
 // ---------------------------------------------------------------------------
 
-/** Three-word runs, for catching a post that repeats one already written. */
-export function runs(text: string): Set<string> {
-  const w = String(text).toLowerCase().replace(/[^a-z0-9\s]+/g, " ").split(/\s+/).filter(Boolean);
-  const out = new Set<string>();
-  for (let i = 0; i + 3 <= w.length; i++) out.add(`${w[i]} ${w[i + 1]} ${w[i + 2]}`);
-  return out;
-}
-export function overlap(a: Set<string>, b: Set<string>): number {
-  if (a.size < 8 || b.size < 8) return 0;
-  let n = 0;
-  for (const x of a) if (b.has(x)) n++;
-  return n / Math.min(a.size, b.size);
-}
+// The checks themselves are problemWith and weekShort (fellowship-desk.ts).
 
-export interface CheckContext {
-  today: string;
-  fellow: { id: number; name: string; friend?: boolean };
-  /** This fellow's posts and drafts (for one-a-day and the week's mix) and earlier posts (for repeats). */
-  own: { id: string; due?: string; kind?: string; title: string; body: string }[];
-  /** Other fellows' posts and drafts from the last 60 days. */
-  others: { owner: string; title: string; body: string }[];
-  /** Every other fellow's full name. */
-  otherNames: string[];
-  /** Each week's posts: this many Studojo and this many personal. */
-  mix: WeekMix;
-}
-export interface CheckOptions { skipId?: string; extra?: { title: string; body: string; due: string; kind: string }[]; allowPast?: boolean; strict?: boolean }
-
-/** Every week (Wednesday to Tuesday) has exactly 2 Studojo posts and 3 personal ones (the founder, 2 and 8 Nov 2026). */
-export interface WeekMix { studojo: number; personal: number }
-export function weekMix(rules: { postsPerWeek: number }): WeekMix {
-  const studojo = studojoPerWeek(rules) ?? 2;
-  return { studojo, personal: Math.max(0, rules.postsPerWeek - studojo) };
-}
 const weekRule = (rules: { postsPerWeek: number }, friend = false) =>
   `${friend ? "This is a friend of the team, not a fellow: personal posts only, never a Studojo post. " : ""}${mixLine(weekMix(rules))} A batch must leave each week that hasn't started at exactly that, so write a fellow's whole week at once.`;
-const mixLine = (m: WeekMix) => `Every week (Wednesday to Tuesday) has exactly ${m.studojo === 0 ? `${m.personal} personal ${m.personal === 1 ? "post" : "posts"} and no Studojo posts` : `${m.studojo} Studojo and ${m.personal} personal posts`}.`;
-
-/**
- * A week that hasn't started yet and doesn't come out at exactly the mix once
- * this batch is in, in plain words, or null. So a fellow's week is written in
- * one batch. The week under way only has to stay within the mix (problemWith).
- */
-export function weekShort(made: { due: string; kind: string }[], ctx: CheckContext): string | null {
-  const thisWeek = weekOf(ctx.today);
-  for (const week of [...new Set(made.map((x) => weekOf(x.due)))].sort()) {
-    if (week <= thisWeek) continue;
-    const all = [...ctx.own.filter((p) => p.due && weekOf(p.due) === week), ...made.filter((x) => weekOf(x.due) === week)];
-    const studojo = all.filter((p) => p.kind === "studojo").length, personal = all.filter((p) => p.kind === "personal").length;
-    if (studojo !== ctx.mix.studojo || personal !== ctx.mix.personal) {
-      return `The week of ${week} would have ${studojo} Studojo and ${personal} personal posts for ${ctx.fellow.name}. ${mixLine(ctx.mix)} Send their whole week in one batch.`;
-    }
-  }
-  return null;
-}
-
-/**
- * The problem with one post, in plain words, or null. `strict` (Claude's
- * writing) adds the repeat and other-fellow checks; the team's own edits skip
- * them. Ids in `own` are "p<id>" for posts, "d<id>" for drafts, "e<id>" for
- * earlier posts.
- */
-export function problemWith(x: { title: string; body: string; kind: string; due: string; photoIdea?: string }, ctx: CheckContext, o: CheckOptions = {}): string | null {
-  const name = x.title ? `"${x.title}"` : "A post";
-  if (x.title.length < 2) return "Every post needs a short title.";
-  if (x.body.length < (o.strict ? 80 : 20)) return `${name}: the post text is missing or too short.`;
-  if (x.body.length > POST_MAX) return `${name} is ${x.body.length} characters. LinkedIn allows ${POST_MAX}.`;
-  if (x.kind !== "studojo" && x.kind !== "personal") return `${name}: the type must be "studojo" or "personal".`;
-  if (x.kind === "studojo" && ctx.fellow.friend) return friendOnly(ctx.fellow.name);
-  // The partnership line on Studojo posts is optional (the team's decision, 4 Nov 2026).
-  if (!isDay(x.due)) return `${name}: the due date must be a date like 2026-11-03.`;
-  if (!o.allowPast && x.due < ctx.today) return `${name}: ${x.due} has already passed.`;
-  const extra = o.extra ?? [];
-  const taken = ctx.own.some((p) => p.id !== o.skipId && p.due === x.due) || extra.some((p) => p.due === x.due);
-  if (taken) return `${name}: ${ctx.fellow.name} already has a post due on ${x.due}. One post a day.`;
-  const week = weekOf(x.due);
-  const sameKind = [...ctx.own.filter((p) => p.id !== o.skipId), ...extra].filter((p) => p.due && p.kind === x.kind && weekOf(p.due) === week).length + 1;
-  if (sameKind > (x.kind === "studojo" ? ctx.mix.studojo : ctx.mix.personal)) {
-    return `${name}: the week of ${week} would have ${sameKind} ${x.kind === "studojo" ? "Studojo" : "personal"} posts for ${ctx.fellow.name}. ${mixLine(ctx.mix)}`;
-  }
-  if (o.strict) {
-    // No post goes up without a photo (the founder, 3 Nov 2026), so Claude says which of the fellow's own photos fits.
-    if ((x.photoIdea ?? "").length < PHOTO_IDEA_MIN) {
-      return `${name}: add "photoIdea", one sentence on which of their own photos to post with it (for example "a photo of you and your team at the hackathon"). Fellows can't post without a photo.`;
-    }
-    // The fellow reads photoIdea on their page (the founder, 7 Nov 2026), so it's said to them, not about them.
-    const first = ctx.fellow.name.trim().split(/\s+/)[0] ?? "";
-    if (/\b(she|her|hers|herself|he|him|his|himself)\b/i.test(x.photoIdea ?? "") || (first.length > 1 && new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(x.photoIdea ?? ""))) {
-      return `${name}: write "photoIdea" to the fellow, who reads it on their page: "you" and "your", not their name, she or he (for example "A photo of you at your desk, or any photo from your internship"). Suggest a photo they very likely already have on their phone.`;
-    }
-    const mine = runs(x.body);
-    for (const p of extra) if (overlap(mine, runs(p.body)) >= SAME_POST) return `${name} repeats too much of another post in this batch ("${p.title}"). Write it fresh.`;
-    for (const p of ctx.own) if (p.id !== o.skipId && overlap(mine, runs(p.body)) >= SAME_POST) return `${name} repeats too much of their post "${p.title || "from before the dashboard"}". Write it fresh.`;
-    for (const p of ctx.others) if (overlap(mine, runs(p.body)) >= SAME_POST) return `${name} repeats too much of ${p.owner}'s post "${p.title}". Write it fresh.`;
-    // A fellow's details must never end up in another fellow's post.
-    const text = `${x.title}\n${x.body}`;
-    for (const n of ctx.otherNames) {
-      if (!/\s/.test(n.trim())) continue;
-      const re = new RegExp(`\\b${n.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")}\\b`, "i");
-      if (re.test(text)) return `${name} mentions ${n.trim()}, another fellow. Each post may only use its own fellow's material.`;
-    }
-  }
-  return null;
-}
 
 async function checkContext(fellowId: number, ex: Exec): Promise<CheckContext | null> {
   const f = await fellow(fellowId, ex);
   if (!f) return null;
   const since = istDate(Date.now() - REPEAT_WINDOW_DAYS * DAY);
   const own = [
-    ...(await postsOf(fellowId, ex)).map((p) => ({ id: `p${p.id}`, due: p.due, kind: p.kind, title: p.title, body: p.body })),
+    // A retired post takes no day and no place in its week (checkPosts), but still counts for repeats.
+    ...checkPosts(await postsOf(fellowId, ex)),
     ...(await draftsOf(fellowId, ex)).map((d) => ({ id: `d${d.id}`, due: d.due, kind: d.kind, title: d.title, body: d.body })),
     ...(await earlierPostsOf(fellowId, ex)).map((e) => ({ id: `e${e.id}`, title: e.title ?? "", body: e.body })),
   ];
@@ -433,7 +351,8 @@ async function checkContext(fellowId: number, ex: Exec): Promise<CheckContext | 
       WHERE d.creator_id <> ${fellowId} AND d.created_at >= ${since}::date
   `)).rows as { owner: string; title: string; body: string }[];
   const otherNames = ((await ex.execute(sql`SELECT full_name FROM ugc_creators WHERE id <> ${fellowId}`)).rows as { full_name: string }[]).map((r) => r.full_name);
-  return { today: istDate(), fellow: { id: f.id, name: f.name, friend: f.friend }, own, others, otherNames, mix: weekMix(rulesFor(f, await programmeRules(ex))) };
+  const rules = await programmeRules(ex);
+  return { today: istDate(), fellow: { id: f.id, name: f.name, friend: f.friend }, own, others, otherNames, mix: weekMix(rulesFor(f, rules)), postingDays: rules.postingDays };
 }
 
 function readInput(x: PostInput) {
@@ -441,6 +360,20 @@ function readInput(x: PostInput) {
 }
 class Refused extends Error { constructor(msg: string, public status = 400) { super(msg); } }
 export const isRefused = (e: unknown): e is Refused => e instanceof Refused;
+
+// The team's saves carry the version they opened (a draft's updatedAt, a post's version, the fellow's version's time,
+// a note's version), and are refused when it changed since, so a stale copy never goes over newer work (audit, 12 Dec
+// 2026: Approve, Save edits and Send back applied whatever the browser had).
+const DRAFT_CHANGED = "This draft changed since you opened it (Claude revised it, the queue moved it, or someone else saved it). Reload the page to see the new version, then make your change again.";
+const NEWER_VERSION = (first: string) => `${first} sent a newer version since you opened this. Reload the page to see it, then decide.`;
+const NOTES_CHANGED = "This changed since you opened it (Claude added to it, or someone else saved it). Reload the page to see the new text, then make your change again.";
+/** Text the team or Claude saves into a field that holds at most `max` characters: refused when longer, never cut. */
+function fitted(v: unknown, max: number, what: string): string {
+  if (typeof v !== "string") throw new Refused(`${what}: send the text as a string.`);
+  const t = v.replace(/\r\n?/g, "\n").trim();
+  if (t.length > max) throw new Refused(`${what} would be ${t.length.toLocaleString("en-US")} characters; the most is ${max.toLocaleString("en-US")}. Shorten it first.`, 413);
+  return t;
+}
 
 /** Runs fn in a transaction holding this fellow's row, so two batches can't book the same day. */
 async function forFellow<T>(fellowId: number, fn: (tx: Exec) => Promise<T>): Promise<T> {
@@ -505,6 +438,10 @@ export async function reviseDraft(draftId: number, input: PostInput & { note?: u
   const owner = await draftOwner(draftId);
   if (owner == null) throw new Refused("That draft isn't waiting for review any more: it was approved or removed.", 404);
   return forFellow(owner, async (tx) => {
+    // As for new drafts: no writing for a fellow who was removed or is paused (audit, 12 Dec 2026).
+    const f = await fellow(owner, tx);
+    if (!f || f.status === "removed") throw new Refused("No fellow with that id.", 404);
+    if (f.status === "paused") throw new Refused(`${f.name} is paused. Check with the team before writing for them.`, 409);
     const d = await loadDraft(draftId, tx);
     if (!d) throw new Refused("That draft isn't waiting for review any more: it was approved or removed.", 404);
     const x = readInput({ title: input.title ?? d.title, body: input.body ?? d.body, kind: input.kind ?? d.kind, due: input.due ?? d.due, angle: input.angle ?? d.angle, photoIdea: input.photoIdea ?? d.photoIdea });
@@ -528,10 +465,11 @@ export async function reviseDraft(draftId: number, input: PostInput & { note?: u
 // The team's side: save, send back, approve, remove; block and release
 // ---------------------------------------------------------------------------
 
-async function teamEdit(tx: Exec, d: Draft, input: PostInput, by: string, opts: { forApproval?: boolean } = {}) {
+async function teamEdit(tx: Exec, d: Draft, input: TeamInput, by: string, opts: { forApproval?: boolean; ctx?: CheckContext } = {}) {
+  if (!sameVersion(input.version, d.updatedAt)) throw new Refused(DRAFT_CHANGED, 409);
   const x = readInput({ title: input.title ?? d.title, body: input.body ?? d.body, kind: input.kind ?? d.kind, due: input.due ?? d.due, angle: d.angle, photoIdea: input.photoIdea ?? d.photoIdea });
   if (opts.forApproval && x.due < istDate()) throw new Refused(`Its due date (${x.due}) has passed. Pick a new date, then approve.`);
-  const ctx = (await checkContext(d.creatorId, tx))!;
+  const ctx = opts.ctx ?? (await checkContext(d.creatorId, tx))!;
   const err = problemWith(x, ctx, { skipId: `d${d.id}`, allowPast: x.due === d.due && !opts.forApproval });
   if (err) throw new Refused(err);
   const versions = [...d.versions];
@@ -539,7 +477,7 @@ async function teamEdit(tx: Exec, d: Draft, input: PostInput, by: string, opts: 
   return { ...d, title: x.title, body: x.body, kind: x.kind as Kind, due: x.due, photoIdea: x.photoIdea, versions };
 }
 
-export async function saveDraft(draftId: number, input: PostInput, by: string) {
+export async function saveDraft(draftId: number, input: TeamInput, by: string) {
   const owner = await draftOwner(draftId);
   if (owner == null) throw new Refused("That draft is gone: it was approved or removed. Refresh the page.", 404);
   await forFellow(owner, async (tx) => {
@@ -553,7 +491,7 @@ export async function saveDraft(draftId: number, input: PostInput, by: string) {
   });
 }
 
-export async function sendBack(draftId: number, input: PostInput & { feedback?: unknown }, by: string) {
+export async function sendBack(draftId: number, input: TeamInput & { feedback?: unknown }, by: string) {
   const text = str(input.feedback, 2000);
   if (text.length < 3) throw new Refused("Say what Claude should change.");
   const owner = await draftOwner(draftId);
@@ -577,14 +515,17 @@ async function approveIn(tx: Exec, d: Draft, by: string) {
     claudeTitle: claude.title, claudeBody: claude.body, editedByTeam: claude.title !== d.title || claude.body !== d.body,
     feedback: d.feedback, versions: d.versions,
   };
+  // A draft the queue moved keeps the day it was first meant for (planned_due), and the post carries it, so its week
+  // counts by that day as a moved post's does.
+  const planned = d.planned && d.planned !== d.due ? d.planned : null;
   await tx.execute(sql`
-    INSERT INTO ugc_creator_posts (creator_id, title, body, kind, due_date, status, created_by, review, photo_idea)
-    VALUES (${d.creatorId}, ${d.title}, ${d.body}, ${d.kind}, ${d.due}::date, 'ready', ${by}, ${JSON.stringify(review)}::jsonb, ${d.photoIdea || null})
+    INSERT INTO ugc_creator_posts (creator_id, title, body, kind, due_date, status, created_by, review, photo_idea, planned_due)
+    VALUES (${d.creatorId}, ${d.title}, ${d.body}, ${d.kind}, ${d.due}::date, 'ready', ${by}, ${JSON.stringify(review)}::jsonb, ${d.photoIdea || null}, ${planned}::date)
   `);
   await tx.execute(sql`DELETE FROM ugc_creator_drafts WHERE id = ${d.id}`);
 }
 
-export async function approveDraft(draftId: number, input: PostInput, by: string) {
+export async function approveDraft(draftId: number, input: TeamInput, by: string) {
   const owner = await draftOwner(draftId);
   if (owner == null) throw new Refused("That draft is gone: it was approved or removed. Refresh the page.", 404);
   await forFellow(owner, async (tx) => {
@@ -595,14 +536,37 @@ export async function approveDraft(draftId: number, input: PostInput, by: string
   });
 }
 
-/** Approves every draft of this fellow that's waiting for review and isn't overdue. */
-export async function approveAll(fellowId: number, by: string) {
+/**
+ * Approves every draft of this fellow that's waiting for review, with the same checks one Approve makes (audit,
+ * 12 Dec 2026: it skipped them all). A draft that fails one stays in review and comes back in `skipped` with why.
+ * `seen` is the drafts the reviewer had open ({ id, version: updatedAt }): a draft not among them, or changed since,
+ * is skipped too, so nothing goes to a fellow that nobody looked at.
+ */
+export async function approveAll(fellowId: number, by: string, seen?: unknown) {
+  const opened = Array.isArray(seen)
+    ? new Map(seen.filter((x): x is { id: unknown; version: unknown } => !!x && typeof x === "object").map((x) => [Number(x.id), x.version] as const))
+    : null;
   return forFellow(fellowId, async (tx) => {
     const today = istDate();
-    const ready = (await draftsOf(fellowId, tx)).filter((d) => d.status === "review" && d.due >= today);
+    const waiting = (await draftsOf(fellowId, tx)).filter((d) => d.status === "review" && d.due >= today);
     const f = await fellow(fellowId, tx);
-    for (const d of ready) await approveIn(tx, d, by);
-    return { approved: ready.length, name: f?.first ?? "" };
+    const ctx = (await checkContext(fellowId, tx))!;
+    const skipped: { id: number; title: string; why: string }[] = [];
+    let approved = 0;
+    for (const d of waiting) {
+      const version = opened ? opened.get(d.id) : d.updatedAt;
+      if (opened && !opened.has(d.id)) { skipped.push({ id: d.id, title: d.title, why: "it came in after you opened the page" }); continue; }
+      try {
+        // Approving one draft turns it into a post on the same day, so the checks for the next one stay the same.
+        const n = await teamEdit(tx, d, { version }, by, { forApproval: true, ctx });
+        await approveIn(tx, n, by);
+        approved++;
+      } catch (e) {
+        if (!isRefused(e)) throw e;
+        skipped.push({ id: d.id, title: d.title, why: e.message === DRAFT_CHANGED ? "it changed since you opened it" : e.message });
+      }
+    }
+    return { approved, skipped, name: f?.first ?? "" };
   });
 }
 
@@ -629,6 +593,7 @@ export async function blockPost(postId: number, reason: unknown, by: string) {
     if (!p) throw new Refused("That post is gone. Refresh the page.", 404);
     if (p.status === "posted") throw new Refused("It's already up on LinkedIn, so it can't be blocked.");
     if (p.status === "blocked") throw new Refused("It's already blocked.");
+    if (p.status !== "ready") throw new Refused(RETIRED);
     const review = { ...(p.review ?? {}), blocked: { at: nowIso(), by, reason: why } };
     await tx.execute(sql`UPDATE ugc_creator_posts SET status = 'blocked', review = ${JSON.stringify(review)}::jsonb, updated_at = NOW() WHERE id = ${postId} AND status = 'ready'`);
   });
@@ -643,6 +608,16 @@ export async function releasePost(postId: number, by: string) {
     if (!p) throw new Refused("That post is gone. Refresh the page.", 404);
     if (p.status !== "blocked") throw new Refused("It isn't blocked.");
     if (p.due < istDate()) throw new Refused(`Its due date (${p.due}) has passed. Pick a new date and save, then release it.`);
+    // While it was on hold, the queue could put another post on its day (a blocked post keeps its day but takes
+    // none), so releasing it as it is would give the fellow two posts on one day (audit, 12 Dec 2026).
+    const rules = await programmeRules(tx);
+    if (!onPostingDay(p.due, rules.postingDays)) throw new Refused(`${notPostingDay(p.due, rules.postingDays)} Pick a new date and save, then release it.`);
+    const taken = (await tx.execute(sql`
+      SELECT 1 FROM ugc_creator_posts WHERE creator_id = ${owner} AND id <> ${postId} AND status IN ('ready', 'posted') AND due_date = ${p.due}::date
+      UNION ALL SELECT 1 FROM ugc_creator_drafts WHERE creator_id = ${owner} AND due_date = ${p.due}::date
+      LIMIT 1
+    `)).rows.length > 0;
+    if (taken) throw new Refused(`Another post or draft is on ${dayNameOf(p.due)} ${p.due} now. Pick a new date and save, then release it.`, 409);
     const r = p.review ?? ({} as Partial<Review>);
     const review = { ...r, blocked: null, blocks: [...(r.blocks ?? []), ...(r.blocked ? [{ ...r.blocked, releasedAt: nowIso(), releasedBy: by }] : [])] };
     await tx.execute(sql`UPDATE ugc_creator_posts SET status = 'ready', review = ${JSON.stringify(review)}::jsonb, updated_at = NOW() WHERE id = ${postId} AND status = 'blocked'`);
@@ -650,17 +625,20 @@ export async function releasePost(postId: number, by: string) {
 }
 
 const VERSION_GONE = "There's no version from the fellow waiting on this post any more. Refresh the page.";
+const RETIRED = "This post was retired from the backlog: it isn't on their page any more.";
 
 /** The fellow's own version of a post, as the team leaves it (edited or not), becomes the post; their page unlocks it. */
-export async function approveVersion(postId: number, text: unknown, by: string) {
-  const body = str(text, POST_MAX);
+export async function approveVersion(postId: number, text: unknown, by: string, seenAt?: unknown) {
+  const body = typeof text === "string" ? text.replace(/\r\n?/g, "\n").trim() : "";
   if (body.length < 20) throw new Refused("The post can't be empty.");
+  if (body.length > POST_MAX) throw new Refused(`It's ${body.length} characters. LinkedIn allows ${POST_MAX}.`);
   const owner = await postOwner(postId);
   if (owner == null) throw new Refused("That post is gone. Refresh the page.", 404);
   await forFellow(owner, async (tx) => {
     const p = await loadPost(postId, tx);
     if (!p) throw new Refused("That post is gone. Refresh the page.", 404);
     if (!p.fellowVersion) throw new Refused(VERSION_GONE);
+    if (!sameVersion(seenAt, p.fellowVersion.at)) throw new Refused(NEWER_VERSION((await fellow(owner, tx))?.first ?? "The fellow"), 409);
     if (p.status !== "ready") throw new Refused(p.status === "blocked" ? "This post is blocked. Release it first." : "It's already up on LinkedIn.");
     const r = p.review ?? ({} as Partial<Review>);
     const v: FellowVersion = { sentAt: p.fellowVersion.at, text: p.fellowVersion.text, before: p.body, decidedAt: nowIso(), decidedBy: by, final: body };
@@ -672,7 +650,7 @@ export async function approveVersion(postId: number, text: unknown, by: string) 
 }
 
 /** The team keeps the original post instead of the fellow's version, and says why; their page shows the note and unlocks the post. */
-export async function keepOriginal(postId: number, reply: unknown, by: string) {
+export async function keepOriginal(postId: number, reply: unknown, by: string, seenAt?: unknown) {
   const note = str(reply, 600);
   if (note.length < 3) throw new Refused("Tell them why in a line: their page shows it.");
   const owner = await postOwner(postId);
@@ -681,35 +659,55 @@ export async function keepOriginal(postId: number, reply: unknown, by: string) {
     const p = await loadPost(postId, tx);
     if (!p) throw new Refused("That post is gone. Refresh the page.", 404);
     if (!p.fellowVersion) throw new Refused(VERSION_GONE);
+    if (!sameVersion(seenAt, p.fellowVersion.at)) throw new Refused(NEWER_VERSION((await fellow(owner, tx))?.first ?? "The fellow"), 409);
     const r = p.review ?? ({} as Partial<Review>);
     const v: FellowVersion = { sentAt: p.fellowVersion.at, text: p.fellowVersion.text, before: p.body, decidedAt: nowIso(), decidedBy: by, keptOriginal: true, reply: note };
     const review = { ...r, fellowVersions: [...(r.fellowVersions ?? []), v] };
     await tx.execute(sql`UPDATE ugc_creator_posts SET rewrite_body = NULL, rewrite_at = NULL, rewrite_reply = ${note},
-      review = ${JSON.stringify(review)}::jsonb, updated_at = NOW() WHERE id = ${postId}`);
+      review = ${JSON.stringify(review)}::jsonb, updated_at = NOW() WHERE id = ${postId} AND rewrite_at IS NOT NULL`);
   });
 }
 
-/** The team marks a post as up (with its link) or records its numbers, when a fellow tells them directly. */
+/**
+ * The team marks a post as up (with its link) or records its numbers, when a fellow tells them directly, or takes a
+ * "posted" back. Checked inside the update, under the fellow's lock (audit, 12 Dec 2026): never a blocked post, and
+ * not while the fellow's own version waits for the team (their page keeps it locked till then).
+ */
 export async function recordPost(postId: number, b: { posted?: unknown; url?: unknown; impressions?: unknown; reactions?: unknown; comments?: unknown }) {
   const n = (v: unknown) => (v === "" || v == null ? null : Math.max(0, Math.round(Number(v)) || 0));
   const url = str(b.url, 500);
   if (url && !/^https?:\/\/(www\.)?linkedin\.com\/(posts\/|feed\/update\/)/i.test(url)) throw new Refused("That isn't a LinkedIn post link (linkedin.com/posts/… or linkedin.com/feed/update/…).");
-  const cur = (await db.execute(sql`SELECT status FROM ugc_creator_posts WHERE id = ${postId}`)).rows[0] as { status: string } | undefined;
-  if (cur?.status === "blocked") throw new Refused("This post is blocked. Release it first.");
-  if (b.posted === false) {
-    await db.execute(sql`UPDATE ugc_creator_posts SET status = 'ready', posted_at = NULL, updated_at = NOW() WHERE id = ${postId}`);
-    return;
-  }
-  const hasNumbers = b.impressions != null && b.impressions !== "";
-  const r = await db.execute(sql`
-    UPDATE ugc_creator_posts SET status = 'posted', posted_at = COALESCE(posted_at, NOW()), post_url = COALESCE(${url || null}::text, post_url),
-      impressions = CASE WHEN ${hasNumbers}::boolean THEN ${n(b.impressions)}::int ELSE impressions END,
-      reactions = CASE WHEN ${hasNumbers}::boolean THEN ${n(b.reactions)}::int ELSE reactions END,
-      comments = CASE WHEN ${hasNumbers}::boolean THEN ${n(b.comments)}::int ELSE comments END,
-      metrics_at = CASE WHEN ${hasNumbers}::boolean THEN NOW() ELSE metrics_at END, updated_at = NOW()
-    WHERE id = ${postId} RETURNING id
-  `);
-  if (!r.rows.length) throw new Refused("That post is gone. Refresh the page.", 404);
+  const owner = await postOwner(postId);
+  if (owner == null) throw new Refused("That post is gone. Refresh the page.", 404);
+  await forFellow(owner, async (tx) => {
+    const whyNot = async (marking = true) => {
+      const p = await loadPost(postId, tx);
+      if (!p) throw new Refused("That post is gone. Refresh the page.", 404);
+      if (p.status === "blocked") throw new Refused("This post is blocked. Release it first.");
+      if (!isLivePost(p)) throw new Refused(RETIRED);
+      if (marking && p.fellowVersion) throw new Refused(`${(await fellow(owner, tx))?.first ?? "The fellow"} sent their own version of this post. Approve it or keep the original first.`, 409);
+    };
+    if (b.posted === false) {
+      // Taken back (marked on the wrong post, say): its link goes too, so it can be saved on the right post (a link
+      // saved on one post can't be saved on another on the fellow's page).
+      const r = await tx.execute(sql`
+        UPDATE ugc_creator_posts SET status = 'ready', posted_at = NULL, post_url = NULL, updated_at = NOW()
+        WHERE id = ${postId} AND status = 'posted' RETURNING id
+      `);
+      if (!r.rows.length) await whyNot(false);
+      return;
+    }
+    const hasNumbers = b.impressions != null && b.impressions !== "";
+    const r = await tx.execute(sql`
+      UPDATE ugc_creator_posts SET status = 'posted', posted_at = COALESCE(posted_at, NOW()), post_url = COALESCE(${url || null}::text, post_url),
+        impressions = CASE WHEN ${hasNumbers}::boolean THEN ${n(b.impressions)}::int ELSE impressions END,
+        reactions = CASE WHEN ${hasNumbers}::boolean THEN ${n(b.reactions)}::int ELSE reactions END,
+        comments = CASE WHEN ${hasNumbers}::boolean THEN ${n(b.comments)}::int ELSE comments END,
+        metrics_at = CASE WHEN ${hasNumbers}::boolean THEN NOW() ELSE metrics_at END, updated_at = NOW()
+      WHERE id = ${postId} AND (status = 'posted' OR (status = 'ready' AND rewrite_body IS NULL)) RETURNING id
+    `);
+    if (!r.rows.length) await whyNot();
+  });
 }
 
 // Photos. No post goes up without one (the founder, 3 Nov 2026): the fellow adds
@@ -772,9 +770,28 @@ export async function removePhoto(postId: number, ref: unknown) {
   await deletePhoto(ref);
 }
 
-export async function setNotes(fellowId: number, b: { teamNotes?: unknown; learnings?: unknown }) {
-  if (b.teamNotes != null) await db.execute(sql`UPDATE ugc_creators SET team_notes = ${str(b.teamNotes, 20000)} WHERE id = ${fellowId}`);
-  if (b.learnings != null) await db.execute(sql`UPDATE ugc_creators SET learnings = ${str(b.learnings, 6000)} WHERE id = ${fellowId}`);
+const TEAM_NOTES_MAX = 20000;
+const LEARNINGS_MAX = 6000;
+const PLAYBOOK_MAX = 12000;
+
+/**
+ * The team saves a fellow's notes or "what works for them" from the desk. Each comes with the version the box
+ * opened with, and is refused when the text changed since (Claude appends to both), instead of replacing what was
+ * added meanwhile (audit, 12 Dec 2026). Text over the limit is refused, never cut.
+ */
+export async function setNotes(fellowId: number, b: { teamNotes?: unknown; learnings?: unknown; teamNotesVersion?: unknown; learningsVersion?: unknown }) {
+  await forFellow(fellowId, async (tx) => {
+    const f = await fellow(fellowId, tx);
+    if (!f) throw new Refused("No fellow with that id.", 404);
+    if (b.teamNotes != null) {
+      if (!sameVersion(b.teamNotesVersion, textVersion(f.teamNotes))) throw new Refused(NOTES_CHANGED, 409);
+      await tx.execute(sql`UPDATE ugc_creators SET team_notes = ${fitted(b.teamNotes, TEAM_NOTES_MAX, "The notes")} WHERE id = ${fellowId}`);
+    }
+    if (b.learnings != null) {
+      if (!sameVersion(b.learningsVersion, textVersion(f.learnings))) throw new Refused(NOTES_CHANGED, 409);
+      await tx.execute(sql`UPDATE ugc_creators SET learnings = ${fitted(b.learnings, LEARNINGS_MAX, "What works for them")} WHERE id = ${fellowId}`);
+    }
+  });
 }
 export async function markNudged(fellowId: number) {
   await ensureCreatorTables();
@@ -793,12 +810,7 @@ const EMAIL_REPLY_TO = "info@studojo.com";
 const EMAIL_SUBJECT_MAX = 160;
 const EMAIL_TEXT_MAX = 4000;
 
-const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-/** The team's plain-text message as simple HTML: its paragraphs and line breaks, with links clickable. */
-export function emailHtml(text: string) {
-  const para = (p: string) => escapeHtml(p).replace(/https?:\/\/[^\s<]*[^\s<.,!?;:)]/g, (u) => `<a href="${u}">${u}</a>`).replace(/\n/g, "<br>");
-  return `<div style="font:15px/1.55 Arial,Helvetica,sans-serif;color:#1d1d1f">${text.split(/\n{2,}/).map((p) => `<p style="margin:0 0 14px">${para(p)}</p>`).join("")}</div>`;
-}
+// The message as HTML: emailHtml (fellowship-desk.ts).
 
 /** Emails one fellow from the desk. A second send of the same email within two minutes is refused (a double click). */
 export async function emailFellow(fellowId: number, b: { kind?: unknown; subject?: unknown; text?: unknown; postId?: unknown }, by: string) {
@@ -848,12 +860,25 @@ async function lastEmails() {
   for (const r of rows) { const at = iso(r.at); if (at) m.set(r.kind === "numbers" ? `post:${r.post_id}` : `${r.kind}:${r.creator_id}`, at); }
   return m;
 }
-export async function setPlaybook(text: unknown, by: string) {
-  await db.execute(sql`UPDATE ugc_playbook SET text = ${str(text, 12000)}, updated_at = NOW(), updated_by = ${by} WHERE id = 1`);
+/**
+ * The lessons every fellow's posts follow. The team's save comes with the version it opened and is refused when the
+ * text changed since (Claude adds lessons). Claude's own save (agent: true) replaces the whole text, as its API says,
+ * but never with nothing: a malformed call can't blank it (audit, 12 Dec 2026); its version is checked when it sends one.
+ */
+export async function setPlaybook(text: unknown, by: string, o: { version?: unknown; agent?: boolean } = {}) {
+  if (o.agent && (typeof text !== "string" || !text.trim())) throw new Refused("Send the whole playbook as text: { \"text\": \"...\" }. It can't be empty.");
+  const next = fitted(text, PLAYBOOK_MAX, "The lessons");
+  await ensureCreatorTables();
+  await db.transaction(async (tx) => {
+    const cur = (await tx.execute(sql`SELECT text FROM ugc_playbook WHERE id = 1 FOR UPDATE`)).rows[0] as { text?: unknown } | undefined;
+    if ((!o.agent || o.version != null) && !sameVersion(o.version, textVersion(String(cur?.text ?? "")))) throw new Refused(NOTES_CHANGED, 409);
+    await tx.execute(sql`UPDATE ugc_playbook SET text = ${next}, updated_at = NOW(), updated_by = ${by} WHERE id = 1`);
+  });
 }
 async function playbook(ex: Exec = db) {
   const r = (await ex.execute(sql`SELECT text, updated_at, updated_by FROM ugc_playbook WHERE id = 1`)).rows[0] as Record<string, unknown> | undefined;
-  return { text: String(r?.text ?? ""), updatedAt: iso(r?.updated_at), by: (r?.updated_by as string) ?? null };
+  const text = String(r?.text ?? "");
+  return { text, version: textVersion(text), updatedAt: iso(r?.updated_at), by: (r?.updated_by as string) ?? null };
 }
 
 // ---------------------------------------------------------------------------
@@ -885,39 +910,6 @@ export function verdictOf(p: Post, own: Post[], all: Post[]) {
   return { level, ratio: Math.round(ratio * 100) / 100, base, basis };
 }
 
-/** A fellow's week-by-week standing, from their posts (same rules as the student page). */
-export function standing(posts: Post[], today: string, postsPerWeek: number) {
-  const thisWeek = weekOf(today);
-  const byWeek = new Map<string, Post[]>();
-  // By the week a post was first meant for: a missed post that moved up the calendar still counts against that week.
-  for (const p of posts) { const w = weekOf(p.planned ?? p.due); if (!byWeek.has(w)) byWeek.set(w, []); byWeek.get(w)!.push(p); }
-  // A blocked post is neither posted nor due (the fellow can't post it): a week is complete once its other posts
-  // are up, and a week where every post is blocked neither counts toward the run nor breaks it (same as creatorStats).
-  const live = (ps: Post[] | undefined) => (ps ?? []).filter((p) => p.status !== "blocked");
-  const allBlocked = (w: string) => { const ps = byWeek.get(w); return !!(ps && ps.length && !live(ps).length); };
-  const complete = (w: string) => { const ps = live(byWeek.get(w)); return ps.length > 0 && ps.every(isPosted); };
-  let run = complete(thisWeek) ? 1 : 0;
-  for (let w = addDays(thisWeek, -7); byWeek.has(w) && (complete(w) || allBlocked(w)); w = addDays(w, -7)) if (complete(w)) run++;
-  const completedWeeks = [...byWeek.keys()].filter(complete).length;
-  const due = live(byWeek.get(thisWeek));
-  const lastWeek = live(byWeek.get(addDays(thisWeek, -7)));
-  const posted = posts.filter(isPosted);
-  const weekday = Math.round((Date.parse(today) - Date.parse(thisWeek)) / DAY);
-  const activity = posts.flatMap((p) => [p.copiedAt, p.postedAt, p.metricsAt]).filter((t): t is string => !!t).sort();
-  const next = MILESTONES.find((m) => completedWeeks < m.weeks) ?? null;
-  return {
-    thisWeek: { due: due.length, posted: due.filter(isPosted).length, missed: due.filter((p) => !isPosted(p) && p.due < today).length },
-    lastWeek: { due: lastWeek.length, posted: lastWeek.filter(isPosted).length },
-    run, completedWeeks, postsPublished: posted.length, impressions: posted.reduce((s, p) => s + imp(p), 0),
-    awaitingNumbers: posted.filter((p) => p.impressions == null && p.postedAt && Date.parse(p.postedAt) < Date.now() - 7 * DAY).length,
-    atRisk: due.length > 0 && due.filter(isPosted).length === 0 && due.some((p) => p.due < today) && weekday >= 1,
-    lastActivity: activity.length ? activity[activity.length - 1] : null,
-    nextMilestone: next ? { id: next.id, name: next.name, weeksToGo: next.weeks - completedWeeks } : null,
-    milestonesReached: MILESTONES.filter((m) => completedWeeks >= m.weeks).map((m) => m.id),
-    postsPerWeek,
-  };
-}
-
 /** Everything the editorial calendar page shows. */
 export async function calendarView() {
   await ensureCreatorTables();
@@ -928,18 +920,26 @@ export async function calendarView() {
   // Numbers typed in, topped up from the fellows' LinkedIn files (until 21 Nov 2026 those were never matched to posts).
   const typedBy = new Map<number, Post[]>();
   for (const p of typed) { if (!typedBy.has(p.creatorId)) typedBy.set(p.creatorId, []); typedBy.get(p.creatorId)!.push(p); }
-  const posts = [...typedBy.entries()].flatMap(([id, ps]) => withFileNumbers(ps, fileWeeks.get(id))).sort((a, b) => a.due.localeCompare(b.due) || a.id - b.id);
+  const withFiles = [...typedBy.entries()].flatMap(([id, ps]) => withFileNumbers(ps, fileWeeks.get(id))).sort((a, b) => a.due.localeCompare(b.due) || a.id - b.id);
+  // Retired posts (the queue drops old missed personal posts beyond a two-week backlog), and any status not on the
+  // fellow's page, are in no view or count here; the fellow's drawer lists them so the team sees what was dropped.
+  const posts = withFiles.filter(isLivePost);
+  const retiredBy = new Map<number, Post[]>();
+  for (const p of withFiles) if (!isLivePost(p)) { if (!retiredBy.has(p.creatorId)) retiredBy.set(p.creatorId, []); retiredBy.get(p.creatorId)!.push(p); }
   const earlier = new Map(((await db.execute(sql`SELECT creator_id, COUNT(*)::int AS n FROM ugc_creator_earlier_posts GROUP BY creator_id`)).rows as { creator_id: number; n: number }[]).map((r) => [Number(r.creator_id), Number(r.n)]));
   const postsBy = new Map<number, Post[]>(), draftsBy = new Map<number, Draft[]>(), storiesBy = new Map<number, number>();
   for (const p of posts) { if (!postsBy.has(p.creatorId)) postsBy.set(p.creatorId, []); postsBy.get(p.creatorId)!.push(p); }
   for (const d of drafts) { if (!draftsBy.has(d.creatorId)) draftsBy.set(d.creatorId, []); draftsBy.get(d.creatorId)!.push(d); }
   for (const s of stories) storiesBy.set(s.creatorId, (storiesBy.get(s.creatorId) ?? 0) + 1);
   const all = posts;
-  // Friends of the team aren't in the programme: their posts and stories stay out of its numbers. Review work
-  // (drafts waiting, sent back, fellows' own versions) still counts everyone's.
+  // The programme's numbers count the fellows still in it: friends of the team aren't in the programme, and a removed
+  // fellow has left it, so neither's posts or stories count (audit, 12 Dec 2026: the dashboard counted removed
+  // fellows' impressions in one total and not in another). Review work (drafts waiting, sent back, fellows' own
+  // versions) still counts everyone's.
   const friends = new Set(fs.filter((f) => f.friend).map((f) => f.id));
-  const prog = posts.filter((p) => !friends.has(p.creatorId));
   const live = fs.filter((f) => f.status !== "removed" && !f.friend);
+  const inProgramme = new Set(live.map((f) => f.id));
+  const prog = posts.filter((p) => inProgramme.has(p.creatorId));
   const studojoImpressions = prog.filter((p) => isPosted(p) && p.kind === "studojo").reduce((s, p) => s + imp(p), 0);
 
   // Impressions credited to the week each post went up, for the last six weeks (India time).
@@ -949,7 +949,8 @@ export async function calendarView() {
   }));
   // Week 1 is the week the first approved posts were due (the founder, 5 Nov 2026: the fellowship's clock
   // starts when posts start going out), or the first join while there are none yet.
-  const firstDue = prog.map((p) => p.due).filter(Boolean).sort()[0];
+  // (Everyone who was in it: the clock doesn't move when a fellow leaves.)
+  const firstDue = posts.filter((p) => !friends.has(p.creatorId)).map((p) => p.planned ?? p.due).filter(Boolean).sort()[0];
   const firstJoin = live.map((f) => f.joined).filter(Boolean).sort()[0] ?? today;
 
   return {
@@ -960,7 +961,7 @@ export async function calendarView() {
       avgPerPost: (() => { const m = prog.filter(measured); return m.length ? Math.round(m.reduce((s, p) => s + imp(p), 0) / m.length) : 0; })(),
       // The goal is impressions on Studojo posts (the founder, 15 Nov 2026: 1M by 30 Nov; the rest don't count).
       avgPerStudojoPost: (() => { const m = prog.filter((p) => measured(p) && p.kind === "studojo"); return m.length ? Math.round(m.reduce((s, p) => s + imp(p), 0) / m.length) : 0; })(),
-      storiesCollected: stories.filter((s) => !friends.has(s.creatorId)).length,
+      storiesCollected: stories.filter((s) => inProgramme.has(s.creatorId)).length,
       draftsWaiting: drafts.filter((d) => d.status === "review").length,
       draftsSentBack: drafts.filter((d) => d.status === "changes").length,
       versionsWaiting: posts.filter((p) => p.status === "ready" && p.fellowVersion).length,
@@ -975,13 +976,15 @@ export async function calendarView() {
         stories: storiesBy.get(f.id) ?? 0,
         earlierPosts: earlier.get(f.id) ?? 0,
         standing: (() => {
-          const st = standing(ps, today, rulesFor(f, rules).postsPerWeek), other = pageActivity.get(f.id) ?? null;
+          // A paused fellow's open posts aren't due or missed (audit, 12 Dec 2026).
+          const st = standing(ps, today, rulesFor(f, rules).postsPerWeek, f.status === "paused"), other = pageActivity.get(f.id) ?? null;
           // A friend isn't held to the programme's weeks, so they're never "at risk".
           return { ...st, atRisk: f.friend ? false : st.atRisk, lastActivity: [st.lastActivity, other].filter((t): t is string => !!t).sort().pop() ?? null };
         })(),
         linkedinFile: files.get(f.id) ?? null,
         emailed: { nudge: emailed.get(`nudge:${f.id}`) ?? null, stories: emailed.get(`stories:${f.id}`) ?? null },
         posts: ps.map((p) => ({ ...p, verdict: verdictOf(p, ps, all), numbersEmailedAt: emailed.get(`post:${p.id}`) ?? null })),
+        retired: retiredBy.get(f.id) ?? [],
         drafts: draftsBy.get(f.id) ?? [],
       };
     }),
@@ -1004,6 +1007,10 @@ export async function programmeDashboard() {
   const everyone = cal.fellows.filter((f) => f.status !== "removed");
   const live = everyone.filter((f) => !f.friend);
   const posts = live.flatMap((f) => f.posts);
+  // What's due, missed or past due: a paused fellow's open posts are none of these (their page shows no posts while
+  // paused), though what they posted still counts (audit, 12 Dec 2026).
+  const paused = new Set(live.filter((f) => f.status === "paused").map((f) => f.id));
+  const held = posts.filter((p) => p.status !== "blocked" && (isPosted(p) || !paused.has(p.creatorId)));
   const postedOn = (p: Post) => (p.postedAt ? istDate(p.postedAt) : null);
   const postingBy = (end: string) => new Set(posts.filter((p) => isPosted(p) && postedOn(p) && postedOn(p)! > addDays(end, -7) && postedOn(p)! <= end).map((p) => p.creatorId)).size;
   // Impressions count toward the goal only from Studojo posts (the founder, 15 Nov 2026).
@@ -1017,7 +1024,7 @@ export async function programmeDashboard() {
   const weeks: string[] = [];
   for (let w = cal.programmeStart; w <= thisWeek; w = addDays(w, 7)) weeks.push(w);
   const weekly = weeks.slice(-8).map((w) => {
-    const due = posts.filter((p) => weekOf(p.planned ?? p.due) === w && p.status !== "blocked");
+    const due = held.filter((p) => weekOf(p.planned ?? p.due) === w);
     const up = posts.filter((p) => isPosted(p) && postedOn(p) && weekOf(postedOn(p)!) === w);
     return {
       week: w, partial: w === thisWeek, due: due.length, postedOfDue: due.filter(isPosted).length,
@@ -1031,14 +1038,19 @@ export async function programmeDashboard() {
     return { kind: k, posted: up.length, impressions: up.reduce((s, p) => s + imp(p), 0), avg: m.length ? Math.round(m.reduce((s, p) => s + imp(p), 0) / m.length) : 0 };
   });
   const drafts = everyone.flatMap((f) => f.drafts);
-  // Posts this week against the target (every active fellow's weekly posts), and day by day.
-  const weekPosts = posts.filter((p) => weekOf(p.planned ?? p.due) === thisWeek && p.status !== "blocked");
+  // Posts this week against the target (every active fellow's weekly posts), and day by day. The queue moves a missed
+  // post up the calendar, so a miss is read from the post's moves (missDays), as the calendar's week grid shows it,
+  // never from a due date in the past (audit, 12 Dec 2026: past due and missed always came out 0).
+  const weekPosts = held.filter((p) => weekOf(p.planned ?? p.due) === thisWeek);
+  const missedOnDay = (p: Post, d: string) => missDays(p, today).includes(d);
   const daily = Array.from({ length: 7 }, (_, i) => addDays(thisWeek, i)).map((d) => ({
     day: d,
-    due: posts.filter((p) => p.due === d && p.status !== "blocked").length,
-    postedOfDue: posts.filter((p) => p.due === d && isPosted(p)).length,
+    // A post missed on this day counts as due here (and again on the day it moved to), as the grid shows it.
+    due: held.filter((p) => p.due === d || missedOnDay(p, d)).length,
+    postedOfDue: held.filter((p) => p.due === d && isPosted(p)).length,
     posted: posts.filter((p) => isPosted(p) && postedOn(p) === d).length,
   }));
+  const overdue = held.filter((p) => p.status === "ready" && pastDue(p, today));
 
   return {
     today, thisWeek, programmeStart: cal.programmeStart, rules: { goal: rules.goal, plan: rules.plan, postsPerWeek: rules.postsPerWeek, studojoPerWeek: studojoPerWeek(rules) },
@@ -1048,8 +1060,8 @@ export async function programmeDashboard() {
       target: live.filter((f) => f.status === "active").reduce((n, f) => n + rulesFor(f, rules).postsPerWeek, 0),
       scheduled: weekPosts.length,
       posted: weekPosts.filter(isPosted).length,
-      dueByToday: weekPosts.filter((p) => p.due <= today).length,
-      missed: weekPosts.filter((p) => !isPosted(p) && p.due < today).length,
+      dueByToday: weekPosts.filter((p) => p.due <= today || missedOn(p, today) != null).length,
+      missed: weekPosts.filter((p) => pastDue(p, today)).length,
       postedToday: posts.filter((p) => isPosted(p) && postedOn(p) === today).length,
       total: posts.filter(isPosted).length,
     },
@@ -1064,9 +1076,10 @@ export async function programmeDashboard() {
     pipeline: {
       drafting: drafts.filter((d) => d.status === "review").length,
       sentBack: drafts.filter((d) => d.status === "changes").length,
-      scheduled: posts.filter((p) => p.status === "ready" && p.due >= today).length,
-      overdue: posts.filter((p) => p.status === "ready" && p.due < today).length,
-      overdueThisWeek: posts.filter((p) => p.status === "ready" && p.due < today && weekOf(p.due) === thisWeek).length,
+      // Coming up: approved, not past due. Past due: missed and still not up (paused fellows' posts are neither).
+      scheduled: posts.filter((p) => p.status === "ready" && p.due >= today && missedOn(p, today) == null).length,
+      overdue: overdue.length,
+      overdueThisWeek: overdue.filter((p) => weekOf(missedOn(p, today)!) === thisWeek).length,
       blocked: posts.filter((p) => p.status === "blocked").length,
       posted: posts.filter(isPosted).length,
       awaitingNumbers: posts.filter((p) => isPosted(p) && p.impressions == null).length,
@@ -1095,15 +1108,17 @@ export async function programmeDashboard() {
         posted: up.length, measured: m.length, avg: m.length ? Math.round(m.reduce((s, p) => s + imp(p), 0) / m.length) : 0,
         best: best ? { title: best.title, impressions: imp(best), url: best.url } : null,
         lastPosted: up.map(postedOn).filter((d): d is string => !!d).sort().pop() ?? null,
-        scheduled: f.posts.filter((p) => p.status === "ready" && p.due >= today).length,
+        scheduled: f.posts.filter((p) => p.status === "ready" && p.due >= today && missedOn(p, today) == null).length,
         drafts: f.drafts.length, stories: f.stories, earlierPosts: f.earlierPosts,
         written: f.posts.filter((p) => p.status !== "blocked").length,
         studojoImpressions: up.filter((p) => p.kind === "studojo").reduce((n, p) => n + imp(p), 0),
         noLink: up.filter((p) => !p.url).length,
         linkedinFile: f.linkedinFile, link: f.link,
-        // This week's posts, by day, as the fellow's page shows them.
+        // This week's posts, by day, as the fellow's page shows them. One the queue moved up after a miss is past due
+        // on its new day; a paused fellow's open posts are paused, not missed.
         week: f.posts.filter((p) => weekOf(p.due) === thisWeek).sort((a, b) => a.due.localeCompare(b.due) || a.id - b.id)
-          .map((p) => ({ id: p.id, due: p.due, kind: p.kind, title: p.title, state: p.status === "blocked" ? "blocked" : isPosted(p) ? "posted" : p.due < today ? "missed" : p.due === today ? "today" : "ahead" })),
+          .map((p) => ({ id: p.id, due: p.due, kind: p.kind, title: p.title,
+            state: p.status === "blocked" ? "blocked" : isPosted(p) ? "posted" : f.status === "paused" ? "paused" : pastDue(p, today) ? "missed" : p.due === today ? "today" : "ahead" })),
       };
     }),
   };
@@ -1186,7 +1201,7 @@ export async function agentRoster() {
         ...(f.friend ? { friend: true, eachWeek: weekRule(rulesFor(f, rules), true) } : {}),
         waitingForReview: ds.filter((d) => d.status === "review").length, sentBack: ds.filter((d) => d.status === "changes").length,
         approvedNotUpYet: ps.filter((p) => p.status === "ready").length, posted: ps.filter(isPosted).length,
-        takenDays: [...ps.map((p) => p.due), ...ds.map((d) => d.due)].filter((d) => d >= today).sort(),
+        takenDays: [...ps.filter(isLivePost).map((p) => p.due), ...ds.map((d) => d.due)].filter((d) => d >= today).sort(),
       };
     }),
   };
@@ -1361,7 +1376,7 @@ export async function agentFellow(id: number) {
       verdict: verdictOf(p, own, all)?.level ?? null, insight: p.insight ? p.insight.slice(0, 300) : null,
     })),
     drafts: ds.map(agentDraft),
-    takenDays: [...own.map((p) => p.due), ...ds.map((d) => d.due)].filter((d) => d >= today).sort(),
+    takenDays: [...own.filter(isLivePost).map((p) => p.due), ...ds.map((d) => d.due)].filter((d) => d >= today).sort(),
     programme: {
       postingDays: rules.postingDays, postsPerWeek: rulesFor(f, rules).postsPerWeek, studojoPerWeek: studojoPerWeek(rulesFor(f, rules)), eachWeek: weekRule(rulesFor(f, rules), f.friend),
       ...(f.friend ? { friend: `${f.name} is a friend of the team, not a fellow: personal posts only, no Studojo posts. Not counted in the programme's numbers.` } : {}),
@@ -1372,15 +1387,21 @@ export async function agentFellow(id: number) {
   });
 }
 
+/** Drafts the team sent back. Only for fellows Claude may write for: not paused or removed ones (revisions are refused for them). */
 export async function agentFeedback() {
   await ensureCreatorTables();
   const [fs, ds] = await Promise.all([fellows(), draftsOf(null)]);
-  const name = new Map(fs.map((f) => [f.id, f.name]));
-  const out = ds.filter((d) => d.status === "changes").map((d) => ({
-    fellow: { id: d.creatorId, name: name.get(d.creatorId) ?? "" }, ...agentDraft(d), openFeedback: d.feedback.filter((f) => !f.resolvedAt).map((f) => f.text),
+  const byId = new Map(fs.map((f) => [f.id, f]));
+  const back = ds.filter((d) => d.status === "changes");
+  const writable = back.filter((d) => byId.get(d.creatorId)?.status === "active");
+  const out = writable.map((d) => ({
+    fellow: { id: d.creatorId, name: byId.get(d.creatorId)?.name ?? "" }, ...agentDraft(d), openFeedback: d.feedback.filter((f) => !f.resolvedAt).map((f) => f.text),
   }));
-  return { count: out.length, drafts: out };
+  const held = back.length - writable.length;
+  return { count: out.length, drafts: out, ...(held ? { notListed: `${held} more ${held === 1 ? "draft is" : "drafts are"} for paused or removed fellows: leave them until the team brings the fellow back.` } : {}) };
 }
+
+const inProgramme = (f: Fellow | undefined) => !!f && f.status !== "removed" && !f.friend;
 
 export async function agentResults(pending: boolean) {
   await ensureCreatorTables();
@@ -1395,7 +1416,8 @@ export async function agentResults(pending: boolean) {
   return {
     posts: out, withoutInsight: out.filter((p) => !p.insight).length,
     postedStillWaitingForNumbers: all.filter((p) => isPosted(p) && p.impressions == null).length,
-    studojoPostImpressions: all.filter((p) => isPosted(p) && p.kind === "studojo").reduce((s, p) => s + imp(p), 0),
+    // Counted as the desk counts the goal: fellows still in the programme (not removed, not friends of the team).
+    studojoPostImpressions: all.filter((p) => isPosted(p) && p.kind === "studojo" && inProgramme(meta.get(p.creatorId))).reduce((s, p) => s + imp(p), 0),
     goal: (await programmeRules()).goal?.impressions ?? 1_000_000,
   };
 }
@@ -1409,15 +1431,24 @@ export async function setInsight(postId: number, note: unknown) {
   if (!r.length) throw new Refused("No posted post with numbers has that id.", 404);
 }
 
-/** Adds Claude's notes from a call or the web app to the team's notes; never replaces them. */
+/**
+ * Adds Claude's notes from a call or the web app to the team's notes; never replaces them. Under the fellow's lock,
+ * so a save from the desk can't cross it, and refused when the notes would be over the limit (audit, 12 Dec 2026:
+ * the end was cut off, which dropped the very notes being added).
+ */
 export async function appendTeamNotes(fellowId: number, text: unknown) {
-  const t = str(text, 6000);
+  const t = fitted(text, 6000, "The notes");
   if (t.length < 10) throw new Refused("Send the notes as text.");
-  const f = await fellow(fellowId);
-  if (!f) throw new Refused("No fellow with that id.", 404);
-  const next = [f.teamNotes.trim(), `Added by Claude on ${istDate()}:\n${t}`].filter(Boolean).join("\n\n").slice(0, 20000);
-  await db.execute(sql`UPDATE ugc_creators SET team_notes = ${next} WHERE id = ${fellowId}`);
-  return next;
+  return forFellow(fellowId, async (tx) => {
+    const f = await fellow(fellowId, tx);
+    if (!f) throw new Refused("No fellow with that id.", 404);
+    const next = appendNote(f.teamNotes, `Added by Claude on ${istDate()}:\n${t}`, TEAM_NOTES_MAX);
+    if (next == null) {
+      throw new Refused(`${f.name}'s notes are nearly full: with these they'd be over ${TEAM_NOTES_MAX.toLocaleString("en-US")} characters. Send a shorter note, or ask the team to trim the notes on the calendar.`, 413);
+    }
+    await tx.execute(sql`UPDATE ugc_creators SET team_notes = ${next} WHERE id = ${fellowId}`);
+    return next;
+  });
 }
 
 export async function addEarlierPosts(fellowId: number, posts: unknown) {
@@ -1443,8 +1474,18 @@ export async function addEarlierPosts(fellowId: number, posts: unknown) {
   return { added, skipped, earlierPosts: have.length };
 }
 
+/**
+ * Claude replaces what works for one fellow. Never with nothing, and only for a fellow who's there (audit, 12 Dec
+ * 2026: a malformed call blanked it, and an unknown id answered ok).
+ */
 export async function setLearnings(fellowId: number, text: unknown) {
-  await db.execute(sql`UPDATE ugc_creators SET learnings = ${str(text, 6000)} WHERE id = ${fellowId}`);
+  if (typeof text !== "string" || !text.trim()) throw new Refused("Send what works for them as text: { \"text\": \"...\" }. It can't be empty.");
+  const t = fitted(text, LEARNINGS_MAX, "What works for them");
+  await forFellow(fellowId, async (tx) => {
+    const f = await fellow(fellowId, tx);
+    if (!f || f.status === "removed") throw new Refused("No fellow with that id.", 404);
+    await tx.execute(sql`UPDATE ugc_creators SET learnings = ${t} WHERE id = ${fellowId}`);
+  });
 }
 
 export const HIRING = HIRING_PIPELINE;

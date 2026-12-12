@@ -32,6 +32,10 @@ import {
 // or a request for stories or a post's numbers). Every POST answers
 // with the fresh desk. Adding fellows and hand-written posts go through
 // /api/ugc-creators.
+//
+// Every change to something Claude, the queue or a fellow can change too carries the version the page opened
+// (version: a draft's updatedAt, a note's version; seenAt: when the fellow sent their version; seen: the drafts
+// "Approve all" showed), and is refused with "changed since you opened it" when it moved on (audit, 12 Dec 2026).
 
 const unauthorized = () => Response.json({ error: "Unauthorized" }, { status: 401 });
 const idOf = (v: unknown) => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= 2147483647 ? n : null; };
@@ -58,18 +62,18 @@ export async function action({ request }: Route.ActionArgs) {
       case "send-back": if (!id) break; await sendBack(id, body, by); break;
       case "approve": if (!id) break; await approveDraft(id, body, by); break;
       case "remove": if (!id) break; await removeDraft(id); break;
-      case "approve-all": if (!id) break; extra = await approveAll(id, by); break;
+      case "approve-all": if (!id) break; extra = await approveAll(id, by, body.seen); break;
       case "block": if (!id) break; await blockPost(id, body.reason, by); break;
       case "release": if (!id) break; await releasePost(id, by); break;
       case "record": if (!id) break; await recordPost(id, body); break;
-      case "version-approve": if (!id) break; await approveVersion(id, body.text, by); break;
-      case "version-keep": if (!id) break; await keepOriginal(id, body.reply, by); break;
+      case "version-approve": if (!id) break; await approveVersion(id, body.text, by, body.seenAt); break;
+      case "version-keep": if (!id) break; await keepOriginal(id, body.reply, by, body.seenAt); break;
       case "photo-idea": if (!id) break; await setPhotoIdea(id, body.photoIdea); break;
       case "photo-remove": if (!id) break; await removePhoto(id, body.ref); break;
       case "notes": if (!id) break; await setNotes(id, body); break;
       case "nudged": if (!id) break; await markNudged(id); break;
       case "email": if (!id) break; extra = await emailFellow(id, body, by); break;
-      case "playbook": await setPlaybook(body.text, by); break;
+      case "playbook": await setPlaybook(body.text, by, { version: body.version }); break;
       default: return Response.json({ error: "Unknown intent" }, { status: 400 });
     }
     if (!id && body.intent !== "playbook") return Response.json({ error: "Invalid id" }, { status: 400 });
