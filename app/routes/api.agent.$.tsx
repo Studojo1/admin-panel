@@ -83,12 +83,14 @@ export async function action({ request, params }: Route.ActionArgs) {
       const ids = await addDrafts(id, body.posts, body.batch);
       return json({ saved: ids.length, draftIds: ids, next: "They wait on the team's calendar until someone approves them. Nothing reaches the fellow before that." });
     }
+    // Refused for a missing or empty text and for an id that isn't a fellow's (setLearnings).
     if (what === "fellows" && id && b === "learnings") { await setLearnings(id, body.text); return json({ ok: true }); }
     if (what === "fellows" && id && b === "notes") return json({ ok: true, teamNotes: await appendTeamNotes(id, body.text) });
     if (what === "fellows" && id && b === "earlier-posts") return json(await addEarlierPosts(id, body.posts));
     if (what === "drafts" && id && !b) return json({ ok: true, draft: agentDraft(await reviseDraft(id, body)) });
     if (what === "posts" && id && b === "insight") { await setInsight(id, body.note); return json({ ok: true }); }
-    if (what === "playbook" && !a) { await setPlaybook(body.text, "claude"); return json({ ok: true }); }
+    // Claude's playbook replaces the whole text, never with nothing (setPlaybook refuses a missing or empty text).
+    if (what === "playbook" && !a) { await setPlaybook(body.text, "claude", { agent: true, version: body.version }); return json({ ok: true }); }
   } catch (e) {
     if (isRefused(e)) return json({ error: e.message, saved: 0 }, e.status);
     throw e;
