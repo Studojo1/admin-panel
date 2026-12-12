@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { FOREVER, pausedThrough, planQueue, weekOf } from "../app/lib/fellowship-queue.ts";
+import { FOREVER, backlogEnd, everMissed, pausedThrough, planFellow, planQueue, weekOf } from "../app/lib/fellowship-queue.ts";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"];
 /** The night's run (after midnight, before the 10 am fellow emails); without it, a run later in the day. */
@@ -237,6 +237,124 @@ test("any queue: one item a day, posted days kept, today left alone after the ni
   }
 });
 
+// ---------------------------------------------------------------- the backlog cap (two weeks of posting days)
+/** A post that was missed before and has moved since: first meant for `planned`. */
+const M = (id, due, planned, kind = "personal") => ({ ...P(id, due, kind), planned, missedBefore: true });
+const isPostingDay = (d) => DAYS.includes(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(`${d}T00:00:00Z`).getUTCDay()]);
+
+test("the backlog reaches two weeks of posting days past today", () => {
+  assert.equal(backlogEnd("2026-12-14", DAYS), "2026-12-28", "Monday 14: 10 posting days on is Monday 28");
+  assert.equal(backlogEnd("2026-12-16", DAYS), "2026-12-30");
+  assert.equal(backlogEnd("2026-12-19", DAYS), "2027-01-01", "from a Saturday");
+  assert.equal(backlogEnd("2026-12-14", ["Tue", "Thu"]), "2026-12-24", "two posting days a week: 4 of them");
+});
+
+test("everMissed: a move written down as missed, or an older one with no reason made after its day", () => {
+  assert.equal(everMissed([{ from: "2026-12-08", to: "2026-12-09", at: "2026-12-08T19:00:00Z", why: "missed" }]), true);
+  assert.equal(everMissed([{ from: "2026-12-08", to: "2026-12-09", at: "2026-12-08T19:00:00Z", why: "pushed" }, { why: "paused" }, { why: "waiting" }, { why: "backlog" }]), false);
+  assert.equal(everMissed([{ from: "2026-12-04", to: "2026-12-07", at: "2026-12-05T01:00:00Z" }]), true, "older move, after its day (India time)");
+  assert.equal(everMissed([{ from: "2026-12-05", to: "2026-12-07", at: "2026-12-04T10:00:00Z" }]), false, "older move, before its day");
+  assert.equal(everMissed(null), false);
+});
+
+test("past two weeks, the oldest missed personal post is retired instead of pushing every post back", () => {
+  // Monday 14, the night's run: Friday's post (missed before) is missed again; the next two weeks are full.
+  const items = [M(1, "2026-12-11", "2026-12-02"), M(2, "2026-12-14", "2026-12-03"), M(3, "2026-12-15", "2026-12-04"),
+    P(4, "2026-12-16", "studojo"), P(5, "2026-12-17", "studojo"), P(6, "2026-12-18"), P(7, "2026-12-21"), P(8, "2026-12-22"),
+    P(9, "2026-12-23", "studojo"), P(10, "2026-12-24", "studojo"), P(11, "2026-12-25"), P(12, "2026-12-28")];
+  const { moves, retire } = planFellow(items, "2026-12-14", DAYS, new Set(), NIGHT);
+  assert.deepEqual(retire, [1]);
+  assert.deepEqual(moves, [], "the rest keep their days");
+  // Without the cap the whole queue would have moved back a day, past Monday 28.
+  assert.ok(planQueue(items, "2026-12-14", DAYS, new Set(), NIGHT).some((m) => m.to > "2026-12-28"));
+});
+
+test("after retiring, the rest close up with no gaps, and today's post stays after the night's run", () => {
+  // Monday 14 at 3 pm, a queue pushed back for weeks: today's post, then Tue 15 to Thu 31, each first meant earlier.
+  const items = [M(0, "2026-12-14", "2026-11-30"), M(1, "2026-12-15", "2026-12-01"), M(3, "2026-12-16", "2026-12-03", "studojo"), M(2, "2026-12-17", "2026-12-02"),
+    M(4, "2026-12-18", "2026-12-04"), P(5, "2026-12-21"), P(6, "2026-12-22"), P(7, "2026-12-23"), P(8, "2026-12-24"), P(9, "2026-12-25"),
+    P(10, "2026-12-28"), P(11, "2026-12-29"), P(12, "2026-12-30"), P(13, "2026-12-31")];
+  [[5, "2026-12-09"], [6, "2026-12-10"], [7, "2026-12-11"], [8, "2026-12-14"], [9, "2026-12-15"], [10, "2026-12-16"], [11, "2026-12-17"], [12, "2026-12-18"], [13, "2026-12-21"]]
+    .forEach(([id, planned]) => { items.find((i) => i.id === id).planned = planned; });
+  const { moves, retire } = planFellow(items, "2026-12-14", DAYS, new Set());
+  assert.deepEqual(retire, [1, 2, 4], "oldest first day first; not today's, not the Studojo post, not posts never missed");
+  assert.ok(!moves.some((m) => m.from === "2026-12-14" || m.to === "2026-12-14"), "today's stays");
+  const rest = items.filter((i) => !retire.includes(i.id) && i.id !== 0);
+  const days = rest.map((i) => moves.find((m) => m.id === i.id)?.to ?? i.due).sort();
+  assert.deepEqual(days, ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28"], "no gaps, nothing past Monday 28");
+  assert.ok(moves.every((m) => m.why === "backlog" && m.to < m.from), "they only move up");
+  // Running it again changes nothing.
+  const again = rest.map((i) => { const m = moves.find((x) => x.id === i.id); return m ? { ...i, due: m.to, planned: i.planned ?? i.due } : i; });
+  assert.deepEqual(planFellow([items[0], ...again], "2026-12-14", DAYS, new Set()), { moves: [], retire: [] });
+});
+
+test("never retired: Studojo posts, posts never missed, a post waiting on the team, a fellow left out, a post put far out on purpose", () => {
+  // Monday 14, the night's run: a missed post pushes a full fortnight past Monday 28.
+  const full = (first) => [first, ...["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28"].map((d, n) => P(n + 1, d))];
+  const plan = (items, opts = {}) => planFellow(items, "2026-12-14", DAYS, new Set(), { ...NIGHT, ...opts });
+  assert.deepEqual(plan(full(M(20, "2026-12-11", "2026-12-02", "studojo"))).retire, [], "a Studojo post");
+  assert.deepEqual(plan(full(P(20, "2026-12-11"))).retire, [20], "missed for the first time tonight: missed, so it goes");
+  assert.deepEqual(plan(full({ ...M(20, "2026-12-11", "2026-12-02"), waiting: true })).retire, [], "its fellow's own version waits for the team");
+  assert.deepEqual(plan(full(M(20, "2026-12-11", "2026-12-02")), { pausedThrough: FOREVER }).retire, [], "left out for good");
+  assert.deepEqual(plan(full(M(20, "2026-12-11", "2026-12-02")), { pausedThrough: "2026-12-14" }).retire, [], "paused through today");
+  assert.deepEqual(plan(full(M(20, "2026-12-11", "2026-12-02")), { pausedThrough: "2026-12-10" }).retire, [20], "the pause is over");
+  const fresh = full({ ...P(20, "2026-12-11", "studojo") });
+  assert.deepEqual(plan(fresh).retire, [], "only fresh posts pushed: nothing to retire");
+  assert.ok(plan(fresh).moves.some((m) => m.to > "2026-12-28"), "so the queue runs on");
+  // The team put a post on Wednesday 30 itself: it isn't backlog.
+  assert.deepEqual(planFellow([M(1, "2026-12-14", "2026-12-02"), P(2, "2026-12-30")], "2026-12-14", DAYS, new Set(), NIGHT), { moves: [], retire: [] });
+});
+
+test("any queue: the cap retires only old missed personal posts, then fits or has none left, and a second run changes nothing", () => {
+  let seed = 4242;
+  const rnd = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648) * n | 0;
+  const day = (base, n) => new Date(Date.parse(`${base}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+  let retiredSome = 0;
+  for (let run = 0; run < 1500; run++) {
+    const today = day("2026-12-01", rnd(40));
+    const opts = { midnight: rnd(2) === 0, pausedThrough: [null, null, null, FOREVER, day(today, rnd(6) - 4)][rnd(5)] };
+    const taken = new Set(Array.from({ length: rnd(2) }, () => day(today, rnd(12))));
+    const items = Array.from({ length: 6 + rnd(14) }, (_, i) => {
+      const due = day(today, rnd(24) - 4);
+      const moved = rnd(2) === 0;
+      return { id: i + 1, what: rnd(5) ? "post" : "draft", kind: rnd(3) ? "personal" : "studojo", due, waiting: rnd(8) === 0,
+        ...(moved ? { planned: day(due, -(1 + rnd(12))), missedBefore: rnd(3) > 0 } : {}) };
+    });
+    const { moves, retire } = planFellow(items, today, DAYS, taken, opts);
+    const ctx = JSON.stringify({ today, opts, taken: [...taken], items });
+    const start = opts.midnight ? today : day(today, 1);
+    const missedNow = new Set(planQueue(items, today, DAYS, taken, opts).filter((m) => m.what === "post" && m.why === "missed").map((m) => m.id));
+    if (retire.length) retiredSome++;
+    for (const id of retire) {
+      const p = items.find((i) => i.id === id && i.what === "post");
+      assert.ok(p && p.kind === "personal" && !p.waiting && (p.missedBefore || missedNow.has(id)), `only missed personal posts: ${ctx}`);
+      assert.ok(!(p.due >= today && p.due < start), `not today's after the night's run: ${ctx}`);
+      assert.ok(!(opts.pausedThrough && opts.pausedThrough >= today), `not while the fellow is left out: ${ctx}`);
+      assert.ok(!moves.some((m) => m.what === "post" && m.id === id), `a retired post doesn't move: ${ctx}`);
+    }
+    const rest = items.filter((i) => !(i.what === "post" && retire.includes(i.id)));
+    const at = (i) => moves.find((m) => m.id === i.id && m.what === i.what)?.to ?? i.due;
+    const finals = rest.map(at);
+    for (const m of moves) {
+      assert.ok(isPostingDay(m.to) && !taken.has(m.to) && finals.filter((d) => d === m.to).length === 1, `onto a free posting day: ${ctx}`);
+      assert.ok(m.to >= start, `never into the past or onto today after the night's run: ${ctx}`);
+      if (opts.pausedThrough === FOREVER) assert.notEqual(m.why, "missed", ctx);
+    }
+    if (retire.length) {
+      const end = backlogEnd(today, DAYS);
+      const over = rest.some((i) => i.what === "post" && at(i) > end && at(i) > (i.planned ?? i.due));
+      const left = rest.some((i) => i.what === "post" && i.kind === "personal" && !i.waiting && (i.missedBefore || missedNow.has(i.id)) && !(i.due >= today && i.due < start));
+      assert.ok(!over || !left, `it fits, or no missed personal post is left to retire: ${ctx}`);
+    }
+    const again = rest.map((i) => {
+      const m = moves.find((x) => x.id === i.id && x.what === i.what);
+      return m ? { ...i, due: m.to, planned: i.planned ?? i.due, missedBefore: i.missedBefore || m.why === "missed" } : i;
+    });
+    assert.deepEqual(planFellow(again, today, DAYS, taken, opts), { moves: [], retire: [] }, `a second run changes nothing: ${ctx}`);
+  }
+  assert.ok(retiredSome > 100, `the cap was exercised (${retiredSome} runs retired posts)`);
+});
+
 // ---------------------------------------------------------------- wiring
 test("wiring: posts move from midnight 9 Dec, the first day each post was meant for is kept, and each move is written down", () => {
   const src = readFileSync(new URL("../app/lib/fellowship-rollover.server.ts", import.meta.url), "utf8");
@@ -255,8 +373,13 @@ test("wiring (12 Dec audit): left-out fellows, locked posts, the night's run, an
   assert.match(src, /rewrite_body IS NOT NULL AS waiting/);
   assert.match(src, /waiting: r\.waiting === true/);
   assert.match(src, /const midnight = istMinutes\(now\) < AT\.fellowEmail;/);
-  assert.match(src, /planQueue\(items, today, postingDays, taken, \{ midnight, /);
+  assert.match(src, /planFellow\(items, today, postingDays, taken, \{ midnight, pausedThrough: /);
   assert.match(src, /UPDATE ugc_creator_drafts SET planned_due = COALESCE\(planned_due, due_date\), due_date = \$\{m\.to\}::date/);
+  // The backlog cap: retired posts leave the queue (status 'retired', review.retired), review.moved is kept.
+  assert.match(src, /\(\{ moves, retire \} = planFellow\(items, today, postingDays, taken, \{ midnight, /);
+  assert.match(src, /to_char\(planned_due, 'YYYY-MM-DD'\) AS planned, review->'moved' AS moved/);
+  assert.match(src, /missedBefore: everMissed\(r\.moved\)/);
+  assert.match(src, /SET status = 'retired', updated_at = NOW\(\),\s+review = jsonb_set\(COALESCE\(review, '\{\}'::jsonb\), '\{retired\}', \$\{JSON\.stringify\(\{ at: now\.toISOString\(\), why: "backlog" \}\)\}::jsonb\)\s+WHERE id = \$\{postId\} AND status = 'ready'/);
   const ddl = readFileSync(new URL("../app/lib/ugc-creators.server.ts", import.meta.url), "utf8");
   assert.match(ddl, /ALTER TABLE ugc_creator_drafts ADD COLUMN IF NOT EXISTS planned_due DATE/);
 });

@@ -6,6 +6,11 @@ const DEFAULT_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"];
 const addDays = (day: string, n: number) => new Date(Date.parse(`${day}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10);
 const dayName = (day: string) => DAY_NAMES[new Date(`${day}T00:00:00Z`).getUTCDay()];
 const apart = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / DAY_MS;
+/** The programme's posting days as a set (Mon to Fri when it names none). */
+const postingSet = (postingDays: string[]) => {
+  const days = postingDays.filter((d) => DAY_NAMES.includes(d));
+  return new Set(days.length ? days : DEFAULT_DAYS);
+};
 
 // ---------------------------------------------------------------- the queue (the founder, 8 Dec 2026)
 // "If they miss any post in the week, let it be Studojo or normal posts, just move their posts to another day ...
@@ -30,13 +35,20 @@ const apart = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - 
 // Why a post moved goes into its review.moved, and the reminder emails count a miss only from "missed": a post whose
 // fellow's own version waits for the team is "waiting", and one whose day passed while the founder had the fellow
 // left out of reminders (skip_ids, skip_until) is "paused" (audit, 12 Dec 2026: a skipped fellow had 8 false misses).
+//
+// The backlog is capped at two weeks of posting days (the founder, 12 Dec 2026; two fellows had 18 posts queued to
+// 6 Jan): see planFellow.
 
 export interface QueueItem {
   id: number; what: "post" | "draft"; kind: string; due: string;
   /** The fellow's own version of this post waits for the team (rewrite_body): it's locked on their page till then. */
   waiting?: boolean;
+  /** The day it was first meant for (planned_due), when it has moved since. */
+  planned?: string;
+  /** It was missed before (a "missed" move in its review.moved, see everMissed). */
+  missedBefore?: boolean;
 }
-export type MoveWhy = "missed" | "paused" | "waiting" | "off day" | "studojo first" | "pushed";
+export type MoveWhy = "missed" | "paused" | "waiting" | "off day" | "studojo first" | "pushed" | "backlog";
 export interface QueueMove { id: number; what: "post" | "draft"; from: string; to: string; why: MoveWhy }
 export interface QueueOptions {
   /** The night's run (after midnight, before the 10 am fellow emails): a missed post may take today. */
@@ -60,18 +72,20 @@ export function pausedThrough(id: number, skipIds: unknown, skipUntil: unknown):
   return typeof until === "string" && /^\d{4}-\d{2}-\d{2}$/.test(until) ? until : null;
 }
 
+/**
+ * Why an item whose day has passed moves. A draft waits for the team's review and a locked post for the team's
+ * decision: neither day passing is the fellow's miss. Nor is one that passed while they were left out.
+ */
+const lateWhy = (i: QueueItem, pausedThrough?: string | null): MoveWhy =>
+  i.what === "draft" || i.waiting ? "waiting" : pausedThrough && i.due <= pausedThrough ? "paused" : "missed";
+
 /** Where each queued item goes; only what changes. Pure, so it can be tested. */
 export function planQueue(items: QueueItem[], today: string, postingDays: string[], taken: Set<string>, opts: QueueOptions = {}): QueueMove[] {
-  const days = postingDays.filter((d) => DAY_NAMES.includes(d));
-  const allowed = new Set(days.length ? days : DEFAULT_DAYS);
+  const allowed = postingSet(postingDays);
   const postingDay = (d: string) => allowed.has(dayName(d));
   // The first day anything may move onto. Before it (today, after the night's run) nothing moves.
   const start = opts.midnight ? today : addDays(today, 1);
   const late = (i: QueueItem) => i.due < today;
-  // A draft waits for the team's review and a locked post for the team's decision: neither day passing is the
-  // fellow's miss. Nor is one that passed while they were left out.
-  const lateWhy = (i: QueueItem): MoveWhy =>
-    i.what === "draft" || i.waiting ? "waiting" : opts.pausedThrough && i.due <= opts.pausedThrough ? "paused" : "missed";
   const stu = (i: QueueItem) => (i.kind === "studojo" ? 0 : 1);
   // Days with a post on them: the posted ones, then each post as it's placed. Drafts take only what's left.
   const used = new Set(taken);
@@ -137,8 +151,91 @@ export function planQueue(items: QueueItem[], today: string, postingDays: string
   const moves: QueueMove[] = [];
   for (const { item, day } of placed) {
     if (day === item.due) continue;
-    const why: MoveWhy = late(item) ? lateWhy(item) : !postingDay(item.due) ? "off day" : item.kind === "studojo" && day < item.due ? "studojo first" : "pushed";
+    const why: MoveWhy = late(item) ? lateWhy(item, opts.pausedThrough) : !postingDay(item.due) ? "off day" : item.kind === "studojo" && day < item.due ? "studojo first" : "pushed";
     moves.push({ id: item.id, what: item.what, from: item.due, to: day, why });
   }
   return moves;
+}
+
+// ---------------------------------------------------------------- the backlog cap (the founder, 12 Dec 2026)
+// Missed posts moved forward for good, so a fellow who kept missing had weeks of old posts queued ahead of the new
+// ones. Now a fellow's ready posts may be pushed at most two weeks of posting days ahead of today (10 with Mon to
+// Fri). Past that, their oldest missed personal posts (oldest first day first) are retired, one at a time, until
+// the queue fits, and the rest close up behind them. Never retired: Studojo posts, posts never missed, a post whose
+// fellow's own version waits for the team, today's after the night's run (the 10 am email named it), and any post
+// of a fellow left out of reminders, during that time. A post the team put further out than that on purpose (never
+// pushed there) doesn't count as backlog.
+
+/** How many weeks of posting days ahead a fellow's posts may be pushed. */
+export const BACKLOG_WEEKS = 2;
+const istDate = (at: string) => { const t = Date.parse(at); return Number.isFinite(t) ? new Date(t + 5.5 * 3600_000).toISOString().slice(0, 10) : ""; };
+
+/** The last day a post may be pushed to: the BACKLOG_WEEKS * (posting days a week)th posting day after today. */
+export function backlogEnd(today: string, postingDays: string[]): string {
+  const allowed = postingSet(postingDays);
+  let d = today;
+  for (let n = 0; n < BACKLOG_WEEKS * allowed.size; ) {
+    d = addDays(d, 1);
+    if (allowed.has(dayName(d))) n++;
+  }
+  return d;
+}
+
+/**
+ * Whether a post was ever missed, from its review.moved: a move "missed", or an older one with no reason whose day
+ * had already passed when it moved (as the reminder emails count it).
+ */
+export function everMissed(moved: unknown): boolean {
+  if (!Array.isArray(moved)) return false;
+  return (moved as { from?: unknown; at?: unknown; why?: unknown }[]).some((m) => !!m && (m.why === "missed"
+    || (m.why == null && typeof m.from === "string" && typeof m.at === "string" && m.from < istDate(m.at))));
+}
+
+/** The queue's moves (planQueue) and the posts to retire to keep the backlog within BACKLOG_WEEKS. Pure. */
+export function planFellow(items: QueueItem[], today: string, postingDays: string[], taken: Set<string>, opts: QueueOptions = {}): { moves: QueueMove[]; retire: number[] } {
+  const moves = planQueue(items, today, postingDays, taken, opts);
+  const allowed = postingSet(postingDays);
+  const start = opts.midnight ? today : addDays(today, 1);
+  const end = backlogEnd(today, postingDays);
+  const key = (i: { what: string; id: number }) => `${i.what}${i.id}`;
+  const heldToday = (i: QueueItem) => i.due >= today && i.due < start; // today's, after the night's run
+  const firstDay = (i: QueueItem) => i.planned ?? i.due;
+  // It fits when no ready post ends up past `end` later than the day it was first meant for.
+  const fits = (ms: QueueMove[], list: QueueItem[]) => list.every((i) => {
+    const day = ms.find((m) => key(m) === key(i))?.to ?? i.due;
+    return i.what !== "post" || day <= end || day <= firstDay(i);
+  });
+  if (fits(moves, items) || (opts.pausedThrough && opts.pausedThrough >= today)) return { moves, retire: [] };
+
+  const missedNow = new Set(moves.filter((m) => m.what === "post" && m.why === "missed").map((m) => m.id));
+  const candidates = items
+    .filter((i) => i.what === "post" && i.kind !== "studojo" && !i.waiting && !heldToday(i) && (i.missedBefore || missedNow.has(i.id)))
+    .sort((a, b) => firstDay(a).localeCompare(firstDay(b)) || a.id - b.id);
+  // The rest re-placed as if the retired posts had never been there: each from the first day it was meant for, so
+  // the ones they pushed back close up behind them (no gaps). Today's, after the night's run, stays.
+  const replan = (rest: QueueItem[]): QueueMove[] => {
+    const floor = (i: QueueItem) => {
+      if (!i.planned || i.planned >= i.due || heldToday(i)) return i.due;
+      return i.planned < today || i.planned > start ? i.planned : start;
+    };
+    const asFirst = rest.map((i) => ({ ...i, due: floor(i) }));
+    const to = new Map(planQueue(asFirst, today, postingDays, taken, opts).map((m) => [key(m), m.to]));
+    const out: QueueMove[] = [];
+    rest.forEach((i, n) => {
+      const day = to.get(key(i)) ?? asFirst[n].due;
+      if (day === i.due) return;
+      const why: MoveWhy = i.due < today ? lateWhy(i, opts.pausedThrough) : day < i.due ? "backlog" : !allowed.has(dayName(i.due)) ? "off day" : "pushed";
+      out.push({ id: i.id, what: i.what, from: i.due, to: day, why });
+    });
+    return out;
+  };
+  const retired = new Set<string>();
+  let rest = items, planned = moves;
+  for (const c of candidates) {
+    if (fits(planned, rest)) break;
+    retired.add(key(c));
+    rest = items.filter((i) => !retired.has(key(i)));
+    planned = replan(rest);
+  }
+  return { moves: planned, retire: candidates.filter((c) => retired.has(key(c))).map((c) => c.id) };
 }
