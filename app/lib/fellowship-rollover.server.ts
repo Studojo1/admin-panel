@@ -81,8 +81,11 @@ export async function rollMissed(now: Date = new Date()): Promise<{ posts: numbe
   return db.transaction(async (tx) => {
     const got = rowsOf(await tx.execute(sql`SELECT pg_try_advisory_xact_lock(${LOCK_KEY}) AS ok`))[0];
     if (!got?.ok) return { posts: 0, drafts: 0, retired: 0 };
-    const rules = rowsOf(await tx.execute(sql`SELECT rules->'postingDays' AS days FROM ugc_programme WHERE id = 1`))[0];
+    const rules = rowsOf(await tx.execute(sql`SELECT rules->'postingDays' AS days, rules->'keepBacklog' AS keep FROM ugc_programme WHERE id = 1`))[0];
     const postingDays = Array.isArray(rules?.days) ? (rules!.days as unknown[]).map(String) : DEFAULT_DAYS;
+    // Fellows whose backlog the founder keeps whole (rules.keepBacklog, a list of fellow ids; 12 Dec 2026): their old
+    // missed posts are never retired and stay at the front of their queue.
+    const keepBacklog = new Set((Array.isArray(rules?.keep) ? (rules!.keep as unknown[]) : []).map(Number).filter(Number.isInteger));
     // Fellows the founder left out of reminders (fellowship_reminder_settings, kept by fellowship-reminders.server.ts).
     // Read through to_jsonb, so a database without that table or those columns yet reads as nobody left out.
     const settings = rowsOf(await tx.execute(sql`SELECT to_regclass('fellowship_reminder_settings') IS NOT NULL AS ok`))[0];
@@ -124,7 +127,7 @@ export async function rollMissed(now: Date = new Date()): Promise<{ posts: numbe
           ...rowsOf(await tx.execute(sql`SELECT id, kind, due_date, to_char(planned_due, 'YYYY-MM-DD') AS planned FROM ugc_creator_drafts WHERE creator_id = ${id}`))
             .map((r) => ({ id: Number(r.id), what: "draft" as const, kind: String(r.kind ?? "personal"), due: day(r.due_date), planned: r.planned ? String(r.planned) : undefined })),
         ];
-        ({ moves, retire } = planFellow(items, today, postingDays, taken, { midnight, pausedThrough: pausedThrough(id, skip?.ids, skip?.until) }));
+        ({ moves, retire } = planFellow(items, today, postingDays, taken, { midnight, pausedThrough: pausedThrough(id, skip?.ids, skip?.until), keepBacklog: keepBacklog.has(id) }));
       } else {
         // Before the queue: overdue drafts to the next free posting days, as before.
         const taken = new Set<string>([

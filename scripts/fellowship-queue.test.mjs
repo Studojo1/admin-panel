@@ -383,3 +383,16 @@ test("wiring (12 Dec audit): left-out fellows, locked posts, the night's run, an
   const ddl = readFileSync(new URL("../app/lib/ugc-creators.server.ts", import.meta.url), "utf8");
   assert.match(ddl, /ALTER TABLE ugc_creator_drafts ADD COLUMN IF NOT EXISTS planned_due DATE/);
 });
+
+test("keepBacklog: a fellow the founder exempts keeps every post, oldest first, even past two weeks", () => {
+  const today = "2026-12-14";
+  const items = [];
+  for (let i = 0; i < 16; i++) {
+    const planned = new Date(Date.parse("2026-11-16T00:00:00Z") + i * 86400000).toISOString().slice(0, 10);
+    items.push({ id: 900 + i, what: "post", kind: "personal", due: planned, planned, missedBefore: true });
+  }
+  const capped = planFellow(items, today, ["Mon", "Tue", "Wed", "Thu", "Fri"], new Set(), { midnight: true });
+  assert.ok(capped.retire.length > 0, "without the exception, the old missed posts beyond two weeks are retired");
+  const kept = planFellow(items, today, ["Mon", "Tue", "Wed", "Thu", "Fri"], new Set(), { midnight: true, keepBacklog: true });
+  assert.deepEqual(kept.retire, [], "with keepBacklog nothing is retired");
+});

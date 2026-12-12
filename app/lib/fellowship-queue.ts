@@ -55,6 +55,8 @@ export interface QueueOptions {
   midnight?: boolean;
   /** The fellow is left out of reminders up to and including this day (FOREVER for skip_ids); null when not. */
   pausedThrough?: string | null;
+  /** Keep this fellow's whole backlog: nothing is retired (the founder's per-fellow exception, rules.keepBacklog). */
+  keepBacklog?: boolean;
 }
 
 /** Wednesday of a day's week: the programme's weeks run Wednesday to Tuesday (as weekOf in ugc-creators.server.ts). */
@@ -205,7 +207,7 @@ export function planFellow(items: QueueItem[], today: string, postingDays: strin
     const day = ms.find((m) => key(m) === key(i))?.to ?? i.due;
     return i.what !== "post" || day <= end || day <= firstDay(i);
   });
-  if (fits(moves, items) || (opts.pausedThrough && opts.pausedThrough >= today)) return { moves, retire: [] };
+  if (fits(moves, items) || opts.keepBacklog || (opts.pausedThrough && opts.pausedThrough >= today)) return { moves, retire: [] };
 
   const missedNow = new Set(moves.filter((m) => m.what === "post" && m.why === "missed").map((m) => m.id));
   const candidates = items
