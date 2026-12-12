@@ -32,7 +32,7 @@ export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
   | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply" | "missed-twice"
-  | "numbers-nudge" | "numbers-twice";
+  | "numbers-nudge" | "numbers-twice" | "stories-ready" | "fellow-warning";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -141,6 +141,8 @@ export interface FellowRow {
   talkedAt: string | null;
   /** Their latest story, or null. */
   lastStoryAt: string | null;
+  /** How many stories they've told their page. */
+  stories?: number;
   /** When the team last wrote a post or draft for them, or null. */
   lastWrittenAt: string | null;
   /** Days (India time) their LinkedIn analytics file came in, the last 45 days. */
@@ -160,7 +162,7 @@ export interface PostRow {
 export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string }
 /** An email that went: sent, or written down in Preview as if sent. */
 export const WENT = (status: string) => status === "sent" || status === "preview";
-const FELLOW_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge", "numbers-nudge"];
+const FELLOW_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge", "numbers-nudge", "fellow-warning"];
 export interface LogRow {
   key: string; kind: Kind; status: string; creatorId: number | null;
   scheduledFor: string | null; sentAt: string | null; createdAt: string; meta: Record<string, unknown> | null;
@@ -197,6 +199,42 @@ export function dueOn(s: Snapshot, date: string) {
 export function notPostedOn(s: Snapshot, date: string) {
   return dueOn(s, date).map((x) => ({ ...x, posts: x.posts.filter((p) => !isUp(p)) })).filter((x) => x.posts.length > 0);
 }
+/** Stories in before the team can write a fellow's posts (their onboarding email asks for 3). */
+export const STORIES_TO_WRITE = 3;
+/** Posts and drafts written for a fellow that are due `from` or later and not up yet. */
+const aheadOf = (s: Snapshot, f: FellowRow, from: string) =>
+  s.posts.filter((p) => p.creatorId === f.id && p.due >= from && !isUp(p) && counts(p)).length + s.drafts.filter((d) => d.creatorId === f.id && d.due >= from).length;
+
+/**
+ * Fellows (not friends) with no post on `date`, and why, so the report accounts for every active fellow
+ * (10 Dec 2026 audit: "5 of 14" left 16 fellows unmentioned).
+ */
+export type IdleGroup = "ready" | "few" | "silent" | "paused" | "later";
+export function noPostOn(s: Snapshot, date: string): { fellow: FellowRow; group: IdleGroup; note: string }[] {
+  const due = new Set(dueOn(s, date).map((x) => x.fellow.id));
+  return s.fellows.filter((f) => !f.friend && !due.has(f.id)).map((f) => {
+    const next = s.posts.filter((p) => p.creatorId === f.id && p.due > date && !isUp(p) && counts(p)).map((p) => p.due).sort()[0];
+    const stories = f.stories ?? (f.talkedAt ? STORIES_TO_WRITE : 0);
+    if (f.skip) return { fellow: f, group: "paused" as const, note: f.skipUntil ? `until ${dayLabel(f.skipUntil)}` : "left out on your request" };
+    if (!f.talkedAt) return { fellow: f, group: "silent" as const, note: f.onboardingMailAt ? `onboarding email ${dayLabel(ist(new Date(f.onboardingMailAt)).date)}` : "no onboarding email yet" };
+    if (next) return { fellow: f, group: "later" as const, note: `next ${dayLabel(next)}` };
+    if (stories < STORIES_TO_WRITE) return { fellow: f, group: "few" as const, note: plural(stories, "story", "stories") };
+    return { fellow: f, group: "ready" as const, note: plural(stories, "story", "stories") };
+  }).sort((a, b) => a.fellow.name.localeCompare(b.fellow.name));
+}
+
+/**
+ * Fellows whose stories are in but who have nothing written ahead: Vanshika's to write, the day it happens rather
+ * than on Saturday (10 Dec 2026). `isNew`: not in an earlier email of this kind, or written for since.
+ */
+export function readyForPosts(s: Snapshot, today: string) {
+  return s.fellows.filter((f) => !f.skip && (f.stories ?? 0) >= STORIES_TO_WRITE && aheadOf(s, f, today) === 0).map((f) => {
+    const told = s.log.filter((l) => l.kind === "stories-ready" && WENT(l.status) && Array.isArray(l.meta?.creatorIds) && (l.meta!.creatorIds as unknown[]).map(Number).includes(f.id))
+      .map((l) => l.sentAt ?? l.createdAt).sort().pop();
+    return { fellow: f, isNew: !told || (!!f.lastWrittenAt && f.lastWrittenAt > told) };
+  }).sort((a, b) => Number(b.isNew) - Number(a.isNew) || a.fellow.name.localeCompare(b.fellow.name));
+}
+
 /** Each active fellow's posts written for the week starting `monday` (approved or waiting for review) against their plan. */
 export function weekNeeds(s: Snapshot, monday: string) {
   const end = addDays(monday, 6);
@@ -368,22 +406,27 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   if (inWindow(minutes, AT.safetyNet, LATE.safetyNet)) {
     const items = atRisk(s, today);
     add({ key: `safety:${today}`, kind: "safety-net", audience: "team", to: VANSHIKA, ...(items.length ? { email: composeSafetyNet(items) } : { skip: "Nothing due in the next 2 days is waiting for approval" }) });
+    const ready = readyForPosts(s, today);
+    add({ key: `stories-ready:${today}`, kind: "stories-ready", audience: "team", to: VANSHIKA, meta: { creatorIds: ready.map((x) => x.fellow.id) },
+      ...(ready.some((x) => x.isNew) ? { email: composeStoriesReady(ready) } : { skip: ready.length ? "Nobody new is waiting for posts" : "Nobody is waiting for posts" }) });
   }
 
   const monday = nextMonday(today);
   if (dow === 6 && inWindow(minutes, AT.saturday, LATE.saturday)) {
-    const short = weekNeeds(s, monday).filter((n) => n.missing > 0);
-    add({ key: `sat-need:${monday}`, kind: "sat-need", audience: "team", to: VANSHIKA, ...(short.length ? { email: composeSaturday(short, monday) } : { skip: "Every fellow's posts for next week are written" }) });
+    // Fellows with no stories and nothing ever written aren't on it: there's nothing to write from (10 Dec 2026).
+    const needs = weekNeeds(s, monday), short = needs.filter((n) => n.missing > 0 && !noMaterial(s, n.fellow));
+    add({ key: `sat-need:${monday}`, kind: "sat-need", audience: "team", to: VANSHIKA, ...(short.length ? { email: composeSaturday(short, monday, silentOf(s, needs)) } : { skip: "Every fellow's posts for next week are written" }) });
   }
   if (dow === 0 && inWindow(minutes, AT.sunday, LATE.sunday)) {
-    add({ key: `sun-deadline:${monday}`, kind: "sun-deadline", audience: "team", to: VANSHIKA, email: composeDeadline(weekNeeds(s, monday), monday) });
+    const needs = weekNeeds(s, monday);
+    add({ key: `sun-deadline:${monday}`, kind: "sun-deadline", audience: "team", to: VANSHIKA, email: composeDeadline(needs.filter((n) => !noMaterial(s, n.fellow)), monday, silentOf(s, needs)) });
     for (const who of [PRANAV, VANSHIKA]) add({ key: `sun-group:${monday}:${who.key}`, kind: "sun-group", audience: "team", to: who, email: composeGroupMessage(monday) });
   }
 
   const yesterday = addDays(today, -1);
   if (isPostingDay(yesterday, s.postingDays) && inWindow(minutes, AT.report, LATE.report)) {
     const items = dueOn(s, yesterday);
-    add({ key: `report:${yesterday}`, kind: "daily-report", audience: "team", to: PRANAV, meta: { reportDate: yesterday }, ...(items.length ? { email: composeReport(items, yesterday, numbersOverdue(s)) } : { skip: `Nobody had a post due ${dayLabel(yesterday)}` }) });
+    add({ key: `report:${yesterday}`, kind: "daily-report", audience: "team", to: PRANAV, meta: { reportDate: yesterday }, ...(items.length ? { email: composeReport(items, yesterday, numbersOverdue(s), noPostOn(s, yesterday)) } : { skip: `Nobody had a post due ${dayLabel(yesterday)}` }) });
     // Fellows who have now missed 2 posts: one email to the founder, right after the report.
     const twice = missedTwice(s);
     add({ key: `missed2:${today}`, kind: "missed-twice", audience: "team", to: PRANAV, meta: { misses: twice.flatMap((x) => x.misses.map((m) => m.key)), creatorIds: twice.map((x) => x.fellow.id) },
@@ -681,29 +724,47 @@ export function composeSafetyNet(items: ReturnType<typeof atRisk>): Email {
     ].join("\n"),
   };
 }
-export function composeSaturday(short: ReturnType<typeof weekNeeds>, monday: string): Email {
+/** No story told and nothing ever written for them: their posts can't be written yet. Named once, not counted. */
+const noMaterial = (s: Snapshot, f: FellowRow) => !f.talkedAt && !f.lastWrittenAt && !s.posts.some((p) => p.creatorId === f.id) && !s.drafts.some((d) => d.creatorId === f.id);
+const silentOf = (s: Snapshot, needs: ReturnType<typeof weekNeeds>) => needs.filter((n) => n.missing > 0 && noMaterial(s, n.fellow)).map((n) => n.fellow);
+const silentLine = (silent: FellowRow[]) => silent.length
+  ? ["", `Not listed: ${silent.map(nameOf).join(", ")}. They haven't told their page any stories yet, so there's nothing to write from.`] : [];
+export function composeStoriesReady(ready: ReturnType<typeof readyForPosts>): Email {
+  const someOld = ready.some((x) => !x.isNew);
+  return {
+    subject: `${plural(ready.length, "fellow")} ready for posts: stories in, nothing written yet`,
+    text: [
+      `${ready.length === 1 ? "This fellow has" : "These fellows have"} told their page their stories, but nothing is written for them to post next:`, "",
+      ...ready.map((x) => `- ${nameOf(x.fellow)}: ${plural(x.fellow.stories ?? 0, "story", "stories")}${x.fellow.lastStoryAt ? `, latest ${dayLabel(ist(new Date(x.fellow.lastStoryAt)).date)}` : ""}${someOld && x.isNew ? " (new)" : ""}`),
+      "", "Write their posts on the calendar:", CALENDAR_URL,
+    ].join("\n"),
+  };
+}
+export function composeSaturday(short: ReturnType<typeof weekNeeds>, monday: string, silent: FellowRow[] = []): Email {
   const missing = short.reduce((n, x) => n + x.missing, 0);
   return {
     subject: `${plural(short.length, "fellow")} still need${short.length === 1 ? "s" : ""} posts for next week`,
     text: [
       `These fellows still need posts for next week (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}), ${plural(missing, "post")} in all:`, "",
       ...short.map((x) => `- ${nameOf(x.fellow)}: ${x.missing} more (${x.written} of ${x.expected} written)`),
+      ...silentLine(silent),
       "", "The deadline is tomorrow, Sunday, at 6 pm.", "", CALENDAR_URL,
     ].join("\n"),
   };
 }
-export function composeDeadline(all: ReturnType<typeof weekNeeds>, monday: string): Email {
+export function composeDeadline(all: ReturnType<typeof weekNeeds>, monday: string, silent: FellowRow[] = []): Email {
   const short = all.filter((x) => x.missing > 0);
   return short.length ? {
     subject: `Deadline now: ${plural(short.length, "fellow")} still missing posts for next week`,
     text: [
       `It's 6 pm on Sunday, the deadline for next week's posts (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}). Still missing:`, "",
       ...short.map((x) => `- ${nameOf(x.fellow)}: ${x.missing} more (${x.written} of ${x.expected} written)`),
+      ...silentLine(silent),
       "", CALENDAR_URL,
     ].join("\n"),
   } : {
     subject: "Deadline: next week's posts are all written",
-    text: `It's 6 pm on Sunday, the deadline for next week's posts (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}). Every active fellow's posts are written. Thank you.`,
+    text: [`It's 6 pm on Sunday, the deadline for next week's posts (${dayLabel(monday)} to ${dayLabel(addDays(monday, 6))}). Every active fellow's posts are written. Thank you.`, ...silentLine(silent)].join("\n"),
   };
 }
 export const GROUP_MESSAGE = [
@@ -720,17 +781,33 @@ export function composeGroupMessage(monday: string): Email {
   };
 }
 export const REPORT_SUBJECT = "Posting report";
-export function composeReport(items: ReturnType<typeof dueOn>, date: string, numbers: ReturnType<typeof numbersOverdue> = []): Email {
+const IDLE_HEADS: [IdleGroup, string][] = [
+  ["ready", "Stories in, no posts written yet"],
+  ["few", "Started talking to their page, under 3 stories so far"],
+  ["silent", "Haven't started talking to their page"],
+  ["paused", "Paused or left out"],
+  ["later", "Next post on a later day"],
+];
+export function composeReport(items: ReturnType<typeof dueOn>, date: string, numbers: ReturnType<typeof numbersOverdue> = [], idle: ReturnType<typeof noPostOn> = []): Email {
   const up = items.filter((x) => x.posts.every(isUp));
   const down = items.filter((x) => !x.posts.every(isUp));
-  const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`, ""];
+  const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`];
+  if (idle.length) lines.push(`${plural(idle.length, "other fellow")} had no post that day (why, at the end).`);
+  lines.push("");
   if (down.length) lines.push("Not posted:", ...down.map((x) => `- ${x.fellow.name}: "${x.posts.filter((p) => !isUp(p)).map((p) => p.title).join('", "')}"`), "");
   if (up.length) lines.push("Posted:", ...up.map((x) => `- ${x.fellow.name}${x.posts[0].postUrl ? `: ${x.posts[0].postUrl}` : ""}`), "");
   const reminded = down.filter((x) => !x.fellow.skip), left = down.filter((x) => x.fellow.skip);
   if (reminded.length) lines.push(`The ${plural(reminded.length, "fellow")} who didn't post get a reminder email at 10 am today, inside their email for today's post when they have one. Reply "send reminder" to send them now instead.`);
   if (left.length) lines.push(`No reminder to ${left.map((x) => x.fellow.name).join(" or ")}: left out on your request.`);
   if (down.length) lines.push("");
-  if (numbers.length) lines.push(`Last week's LinkedIn numbers not in yet (due Sunday, ${weekLabel(numbers[0].saturday)}). They get a reminder every weekday until they upload:`, ...numbers.map((x) => `- ${x.fellow.name}`));
+  if (numbers.length) lines.push(`Last week's LinkedIn numbers not in yet (due Sunday, ${weekLabel(numbers[0].saturday)}). They get a reminder every weekday until they upload:`, ...numbers.map((x) => `- ${x.fellow.name}`), "");
+  if (idle.length) {
+    lines.push(`No post on ${dayLabel(date)} (${plural(idle.length, "fellow")}):`);
+    for (const [g, head] of IDLE_HEADS) {
+      const xs = idle.filter((x) => x.group === g);
+      if (xs.length) lines.push(`${head}: ${xs.map((x) => `${x.fellow.name} (${x.note})`).join(", ")}`);
+    }
+  }
   return { subject: `${REPORT_SUBJECT}: ${dayLabel(date)}`, text: lines.join("\n").trim() };
 }
 export const WHATSAPP_MESSAGE = "Hi! Today's post isn't up on LinkedIn yet. It's ready on your fellowship page. Once it's up, please paste the post's link on your page. Team Studojo";
