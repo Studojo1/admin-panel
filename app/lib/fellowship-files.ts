@@ -9,7 +9,11 @@
 
 export interface FilePost { url: string | null; publishedOn: string | null; impressions: number | null }
 export interface FileWeek { uploadedAt: string; periodStart: string | null; periodEnd: string | null; posts: FilePost[] }
-export interface OurPost { id: number; body: string; url: string | null; postedAt: string | null; status: string }
+export interface OurPost {
+  id: number; body: string; url: string | null; postedAt: string | null; status: string;
+  /** The fellow's own line, which their page puts above the post when they copy it (own_line). */
+  ownLine?: string | null;
+}
 export interface FileNumbers { impressions: number; uploadedAt: string; periodEnd: string | null; url: string | null }
 
 const LINKEDIN_ID = /(?:activity|share|ugcPost)[:-](\d{15,22})/i;
@@ -50,6 +54,25 @@ export function sameOpening(body: string, url: string | null | undefined): boole
   return k >= MIN_WORDS && lw.slice(0, k).every((w, i) => w === bw[i]);
 }
 
+/** The label older Studojo posts opened with; the fellow's page takes it off before they copy the post. */
+const PARTNERSHIP_LINE = /^in partnership with studojo/i;
+/**
+ * The ways one of our posts can start on LinkedIn (audit, 12 Dec 2026: only the body was tried): the body; the
+ * fellow's own line and then the body, as their page copies it; and the body without a leading "In partnership with
+ * Studojo" line, as their page strips it. The fellow page's copy of this file (studojo.com) matches the same way.
+ */
+export function openingsOf(p: { body: string; ownLine?: string | null }): string[] {
+  const body = p.body ?? "";
+  const out = [body];
+  const own = (p.ownLine ?? "").trim();
+  if (own) out.push(`${own} ${body}`);
+  const lines = body.replace(/^\s+/, "").split("\n");
+  if (PARTNERSHIP_LINE.test(lines[0].trim())) out.push(lines.slice(1).join("\n"));
+  return out;
+}
+/** Whether a link's opening words agree with any way the post can start (openingsOf). */
+export const postOpens = (p: { body: string; ownLine?: string | null }, url: string | null | undefined) => openingsOf(p).some((t) => sameOpening(t, url));
+
 const day = (iso: string | null) => (iso ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(iso)) : null);
 
 /**
@@ -70,7 +93,7 @@ export function numbersFromFiles(posts: OurPost[], weeks: FileWeek[]): Map<numbe
       // The same id first, then an id made moments apart (activity and share), then the opening words.
       let match = xid == null ? [] : posted.filter((p) => ids.get(p.id) === xid);
       if (!match.length) match = posted.filter((p) => sameLinkedInPost(ids.get(p.id) ?? null, xid));
-      if (!match.length) match = posted.filter((p) => sameOpening(p.body, x.url));
+      if (!match.length) match = posted.filter((p) => postOpens(p, x.url));
       if (match.length !== 1) continue;
       const p = match[0];
       const published = x.publishedOn ?? day(p.postedAt);

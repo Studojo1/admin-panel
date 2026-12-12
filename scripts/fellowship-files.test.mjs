@@ -4,7 +4,7 @@
 // (a different id made moments apart), or not at all. Every person and post here is made up.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { linkWords, linkedInId, numbersFromFiles, sameLinkedInPost, sameOpening } from "../app/lib/fellowship-files.ts";
+import { linkWords, linkedInId, numbersFromFiles, openingsOf, postOpens, sameLinkedInPost, sameOpening } from "../app/lib/fellowship-files.ts";
 
 // Two ids for one post, the activity made 436 ms after the share (the top bits are milliseconds).
 const SHARE = 7527010149639622657n;
@@ -90,4 +90,25 @@ test("ids made seconds apart, and an opening line changed after posting: still t
     { url: `https://www.linkedin.com/posts/asha-k_how-many-applications-have-you-sent-ugcPost-${UGC}-Zisy`, publishedOn: "2026-11-11", impressions: 175 },
   ])];
   assert.equal(numbersFromFiles(ours, files).get(1)?.impressions, 175);
+});
+
+test("opening words: the post may start with the fellow's own line, or (an older Studojo post) without its partnership label", () => {
+  // Audit, 12 Dec 2026: only the body was tried, so these posts never took their numbers from the file.
+  const own = { body: "Six hackathons and six losses in two months taught me this.", ownLine: "Honest one before the week starts", url: null };
+  const own_url = `https://www.linkedin.com/posts/asha-k_honest-one-before-the-week-starts-six-share-${SHARE}`;
+  assert.equal(sameOpening(own.body, own_url), false, "the body alone doesn't open that way");
+  assert.equal(postOpens(own, own_url), true, "own line, then the body, as their page copies it");
+  const label = { body: "In partnership with Studojo\n\nForty people stopped at our stall in one hour, here is why.", url: null };
+  const label_url = `https://www.linkedin.com/posts/asha-k_forty-people-stopped-at-our-stall-in-share-${SHARE}`;
+  assert.equal(postOpens(label, label_url), true, "the label their page takes off");
+  assert.equal(postOpens({ body: "Forty people stopped at our stall in one hour." }, label_url), true, "the body itself still works");
+  assert.deepEqual(openingsOf({ body: "Just the post, no line, no label." }), ["Just the post, no line, no label."]);
+  assert.equal(postOpens({ body: "In partnership with Studojo\n\nSomething else entirely happened at the fest." }, label_url), false);
+  // And numbersFromFiles uses them.
+  const got = numbersFromFiles(
+    [{ id: 7, ...own, postedAt: "2026-11-13T05:00:00Z", status: "posted" }, { id: 8, ...label, postedAt: "2026-11-14T05:00:00Z", status: "posted" }],
+    [week("2026-11-09", "2026-11-15", [{ url: own_url, publishedOn: "2026-11-13", impressions: 210 }, { url: label_url, publishedOn: "2026-11-14", impressions: 95 }])],
+  );
+  assert.equal(got.get(7)?.impressions, 210);
+  assert.equal(got.get(8)?.impressions, 95);
 });
