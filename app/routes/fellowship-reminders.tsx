@@ -57,7 +57,7 @@ const KIND: Record<string, string> = {
 };
 const STATUS: Record<string, { label: string; cls: string }> = {
   sent: { label: "Sent", cls: "pill-active" }, preview: { label: "Would have gone", cls: "pill-new" }, queued: { label: "Waiting its turn", cls: "pill-new" }, sending: { label: "Sending", cls: "pill-new" },
-  failed: { label: "Failed", cls: "pill-risk" }, skipped: { label: "Not needed", cls: "pill-paused" }, merged: { label: "In the 10 am email", cls: "pill-paused" },
+  failed: { label: "Failed", cls: "pill-risk" }, skipped: { label: "Not needed", cls: "pill-paused" }, merged: { label: "In that day's email", cls: "pill-paused" },
   received: { label: "Received", cls: "pill-active" }, ignored: { label: "Not a request", cls: "pill-paused" },
 };
 const statusPill = (s: string) => { const x = STATUS[s] ?? { label: s, cls: "pill-paused" }; return <span className={`pill ${x.cls}`}>{x.label}</span>; };
