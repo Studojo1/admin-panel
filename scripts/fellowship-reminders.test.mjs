@@ -144,10 +144,10 @@ test("9 am report to the founder, about yesterday's posting day only", () => {
   assert.equal(tue[0].email.subject, "Posting report: Mon 30 Nov");
   assert.match(tue[0].email.text, /^1 of 2 fellows posted/);
   assert.match(tue[0].email.text, /Not posted:\n- Ronak: "Post 2"/);
-  assert.match(tue[0].email.text, /The 1 fellow who didn't post get a reminder email at 10 am today/);
+  assert.match(tue[0].email.text, /The 1 fellow who didn't post gets a reminder email at 10 am today/);
   assert.match(tue[0].email.text, /Reply "send reminder" to send them now instead/);
-  assert.doesNotMatch(tue[0].email.text.split("No post on")[0], /Mitra/, "a friend isn't counted or in the not-posted list");
-  assert.match(tue[0].email.text, /Friend of the team, no reminders: Mitra/, "but is named at the end");
+  assert.doesNotMatch(tue[0].email.text.split("Friend of the team")[0], /Mitra/, "a friend isn't counted or in the not-posted list");
+  assert.match(tue[0].email.text, /\nFriend of the team, no reminders: Mitra \(post not up: "Post 3"\)$/, "but is named at the end, with their post (12 Dec 2026 audit)");
   assert.equal(R.plan(snap(at("2026-11-30", "09:00"), { fellows, posts })).filter((x) => x.kind === "daily-report").length, 0, "Monday: yesterday was Sunday");
 });
 
@@ -170,7 +170,7 @@ test("a fellow's email is written as it goes out: nothing if they posted, yester
   assert.match(c.email.text, /Hi Ronak,/);
   assert.match(c.email.text, /"Post 2"/);
   assert.match(c.email.text, /Your post for Monday, "Post 1", isn't up yet either/);
-  assert.match(c.email.text, /https:\/\/studojo\.com\/fellowship-growth\/ronak-x/);
+  assert.match(c.email.text, /https:\/\/app\.studojo\.com\/fellowship-growth\/ronak-x/);
   assert.deepEqual(c.merged, ["2026-11-30"]);
   assert.equal(R.composeFellow(snap(now, { fellows, posts: [post(2, 1, "2026-12-01", { status: "posted" })] }), "fellow-day", 1), null);
 });
@@ -185,12 +185,22 @@ test("the founder's 'send reminder': folded into the 10 am email when it hasn't 
   // At 10 am, Ronak's 10 am email is planned in the same tick: still no separate reminder for Ronak.
   const ten = R.plan(snap(at("2026-12-01", "10:00"), { fellows, posts, log: [ask(at("2026-12-01", "09:30").toISOString())] }));
   assert.equal(ten.filter((x) => x.kind === "fellow-missed" && x.creatorId === 1).length, 0);
-  // After Ronak's 10 am email went out, a later ask gets its own email.
+  // After Ronak's 10 am email went out, a later ask waits for tomorrow's email: one email a day (12 Dec 2026 audit).
   const sentDay = { key: "fellow-day:2026-12-01:1", kind: "fellow-day", status: "sent", creatorId: 1, scheduledFor: at("2026-12-01", "10:00").toISOString(), sentAt: at("2026-12-01", "10:00").toISOString(), createdAt: at("2026-12-01", "10:00").toISOString(), meta: null };
   const saraDone = { key: "fellow-missed:2026-11-30:2", kind: "fellow-missed", status: "sent", creatorId: 2, scheduledFor: null, sentAt: at("2026-12-01", "10:05").toISOString(), createdAt: at("2026-12-01", "10:00").toISOString(), meta: { reportDate: "2026-11-30" } };
-  const later = R.plan(snap(at("2026-12-01", "11:00"), { fellows, posts, log: [sentDay, saraDone, { ...ask(at("2026-12-01", "11:00").toISOString()), meta: { reportDate: "2026-11-30", creatorIds: [1] } }] })).filter((x) => x.kind === "fellow-missed");
-  assert.deepEqual(later.map((x) => x.creatorId), [1]);
-  const c = R.composeFellow(snap(at("2026-12-01", "11:00"), { fellows, posts }), "fellow-missed", 1, "2026-11-30");
+  const lateAsk = { ...ask(at("2026-12-01", "11:00").toISOString()), meta: { reportDate: "2026-11-30", creatorIds: [1] } };
+  const later = R.plan(snap(at("2026-12-01", "11:00"), { fellows, posts, log: [sentDay, saraDone, lateAsk] })).filter((x) => x.kind === "fellow-missed");
+  assert.deepEqual(later.map((x) => x.creatorId), []);
+  // Not in the night: the next morning at 10 am, folded into that day's post email.
+  const wed = [...posts, post(4, 1, "2026-12-02")];
+  assert.equal(R.plan(snap(at("2026-12-02", "00:10"), { fellows, posts: wed, log: [sentDay, saraDone, lateAsk] })).filter((x) => x.audience === "fellows").length, 0);
+  const next = R.plan(snap(at("2026-12-02", "10:00"), { fellows, posts: wed, log: [sentDay, saraDone, lateAsk] })).filter((x) => x.audience === "fellows");
+  assert.deepEqual(next.map((x) => [x.kind, x.creatorId]), [["fellow-day", 1]]);
+  const folded = R.composeFellow(snap(at("2026-12-02", "10:00"), { fellows, posts: wed, log: [sentDay, saraDone, lateAsk] }), "fellow-day", 1);
+  assert.match(folded.email.text, /Your posts for Monday and Tuesday, "Post 1" and "Post 3", aren't up yet either\. Please post them today as well\./);
+  assert.deepEqual(folded.merged, ["2026-11-30", "2026-12-01"]);
+  // A missed post's own email, for a fellow with no post that day.
+  const c = R.composeFellow(snap(at("2026-12-01", "11:00"), { fellows, posts: posts.filter((p) => p.id !== 3) }), "fellow-missed", 1, "2026-11-30");
   assert.equal(c.email.subject, "Your post for Monday isn't up yet");
 });
 
@@ -232,7 +242,7 @@ test("onboarding: from the day after the onboarding email, one email a day at 11
   assert.equal(e.subject, R.ONBOARD_SUBJECT);
   assert.match(e.text, /Hi Rochana,\n\nYour fellowship page is ready, but you haven't started talking to it yet\./);
   assert.match(e.text, /Talk tab/);
-  assert.match(e.text, /https:\/\/studojo\.com\/fellowship-growth\/rochana-x/);
+  assert.match(e.text, /https:\/\/app\.studojo\.com\/fellowship-growth\/rochana-x/);
   const day2 = R.composeOnboard(snap(at("2026-12-02", "11:00"), { fellows: [f], log: [{ key: "onboard:2026-12-01:7", kind: "onboard-nudge", status: "sent", creatorId: 7, scheduledFor: null, sentAt: at("2026-12-01", "11:00").toISOString(), createdAt: at("2026-12-01", "11:00").toISOString(), meta: null }] }), 7);
   assert.match(day2.text, /Just a reminder/);
 });
@@ -362,7 +372,7 @@ test("wiring: Azure sends (never studojo@gmail.com), Preview sends nothing, Off 
   assert.match(src, /if \(st\.startAt && now\.getTime\(\) < Date\.parse\(st\.startAt\)\) return/, "nothing before the start date");
   assert.match(src, /R\.GAP\.min \* 60000/, "a fellow email waits for the gap after the last one");
   assert.match(src, /kind: "onboard-alert", audience: "team", to: snap\.team\.pranav[^\n]*replyTo: w\.email/, "the founder's alert answers straight to the fellow");
-  assert.match(src, /const r = await deliver\(st, to, c\.email, R\.INBOX\)/, "every fellow email replies into the inbox the server reads");
+  assert.match(src, /const r = await deliver\(st, to, c\.email, R\.INBOX, rep\)/, "every fellow email replies into the inbox the server reads");
   assert.equal(R.INBOX, "studojo@gmail.com");
   assert.equal((src.match(/sendGmail\(/g) ?? []).length, 2, "Gmail is used in one place only");
   assert.match(src, /kind: "onboard-alert"[^\n]*\}, `\$\{w\.name\} via Studojo`\)/, "only a fellow's reply, passed to the founder, goes from studojo@gmail.com");
@@ -409,7 +419,7 @@ test("2 missed posts: one email to the founder after the 9 am report, then again
   assert.equal(p.length, 1);
   assert.equal(p[0].to.email, PRANAV.email);
   assert.equal(p[0].email.subject, "Ronak has missed 2 posts");
-  assert.match(p[0].email.text, /Ronak: 2 missed posts\n- Thu 3 Dec: "Post 1"\n- Fri 4 Dec: "Post 2"\nWhatsApp: \+91900000001 \| Email: ronak@example.com\nhttps:\/\/studojo\.com\/fellowship-growth\/ronak-x/);
+  assert.match(p[0].email.text, /Ronak: 2 missed posts\n- Thu 3 Dec: "Post 1"\n- Fri 4 Dec: "Post 2"\nWhatsApp: \+91900000001 \| Email: ronak@example.com\nhttps:\/\/app\.studojo\.com\/fellowship-growth\/ronak-x/);
   assert.match(p[0].email.text, /You'll hear about a fellow again after 2 more missed posts\./);
   assert.deepEqual(p[0].meta.misses, ["1:2026-12-03", "2:2026-12-04"]);
   // Told: not again for those posts. Sara misses a second one: she's next.
@@ -468,13 +478,16 @@ test("the queue (9 Dec 2026): a post missed and moved up still counts as missed 
   const old = R.composeFellow(snap(at("2026-12-09", "10:00"), { fellows, posts: [post(1, 1, "2026-12-09", { missedFrom: ["2026-11-24"] })] }), "fellow-day", 1);
   assert.match(old.email.text, /It was planned for Tue 24 Nov and moved to today/, "an older day is named by its date");
   assert.deepEqual(c.merged, ["2026-12-07"], "Monday's reminder is covered, so no second email");
-  // Missed again on Tuesday: two misses, so the founder hears on Wednesday.
+  // Missed again on Tuesday: still one missed post, with both days (12 Dec 2026 audit: posts, not days).
   const twice = post(1, 1, "2026-12-09", { missedFrom: ["2026-12-07", "2026-12-08"] });
-  const wed = R.missedTwice(snap(at("2026-12-09", "09:00"), { fellows, posts: [twice] }));
-  assert.deepEqual(wed.map((x) => [x.fellow.name, x.misses.map((m) => m.day)]), [["Ronak", ["2026-12-07", "2026-12-08"]]]);
-  assert.match(R.composeMissedTwice(wed).text, /Ronak: 2 missed posts\n- Mon 7 Dec: "Post 1"\n- Tue 8 Dec: "Post 1"/);
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-09", "09:00"), { fellows, posts: [twice] })), []);
+  // A second post missed too: now 2, and the first names both its days once.
+  const other = post(5, 1, "2026-12-08");
+  const wed = R.missedTwice(snap(at("2026-12-09", "09:00"), { fellows, posts: [twice, other] }));
+  assert.deepEqual(wed.map((x) => [x.fellow.name, x.misses.map((m) => [m.post.id, m.days])]), [["Ronak", [[1, ["2026-12-07", "2026-12-08"]], [5, ["2026-12-08"]]]]]);
+  assert.match(R.composeMissedTwice(wed).text, /Ronak: 2 missed posts\n- Mon 7 Dec \(moved, and still not up on Tue 8 Dec\): "Post 1"\n- Tue 8 Dec: "Post 5"/);
   // Posted late on Wednesday: those misses still happened.
-  assert.equal(R.missedTwice(snap(at("2026-12-10", "09:00"), { fellows, posts: [{ ...twice, status: "posted" }] })).length, 1);
+  assert.equal(R.missedTwice(snap(at("2026-12-10", "09:00"), { fellows, posts: [{ ...twice, status: "posted", postedAt: at("2026-12-09", "15:00").toISOString() }, other] })).length, 1);
 });
 
 test("the 9 am report lists who owes last week's numbers, by the reminders' rule, never anyone left out (9 Dec 2026)", () => {
@@ -486,8 +499,10 @@ test("the 9 am report lists who owes last week's numbers, by the reminders' rule
   const text = R.plan(s).find((x) => x.kind === "daily-report").email.text;
   assert.match(text, /Last week's LinkedIn numbers not in yet \(due Sunday, Sun 29 Nov to Sat 5 Dec\)\. They get a reminder every weekday until they upload:\n- Ronak/);
   assert.doesNotMatch(text.split("Last week's")[1].split("No post on")[0], /Harsh|Sara/);
-  assert.match(text, /The 1 fellow who didn't post get a reminder email at 10 am today/, "Harsh isn't counted");
-  assert.match(text, /No reminder to Harsh: left out on your request\./);
+  assert.match(text, /^0 of 1 fellow posted their Tue 8 Dec post\./, "Harsh, paused, isn't counted");
+  assert.match(text, /The 1 fellow who didn't post gets a reminder email at 10 am today/);
+  assert.doesNotMatch(text.split("No post on")[0], /Harsh/, "a paused day isn't a miss (12 Dec 2026 audit)");
+  assert.match(text, /Paused or left out: Harsh \(until Sun 13 Dec, "Post 6" not up\)/);
 });
 
 test("last week's numbers (8 Dec 2026): due Sunday; every weekday until they upload, a line in the post email or an email on its own", () => {
@@ -506,7 +521,7 @@ test("last week's numbers (8 Dec 2026): due Sunday; every weekday until they upl
   const ten = R.plan(mon("10:00"));
   assert.equal(ten.filter((x) => x.kind === "numbers-nudge").length, 0);
   const c = R.composeFellow(mon("10:00"), "fellow-day", 1);
-  assert.match(c.email.text, /Also: your LinkedIn numbers for Sun 6 Dec to Sat 12 Dec aren't on your page yet\. They were due on Sunday\. Upload the file in the Numbers tab: https:\/\/studojo\.com\/fellowship-growth\/ronak-x\/numbers/);
+  assert.match(c.email.text, /Also: your LinkedIn numbers for Sun 6 Dec to Sat 12 Dec aren't on your page yet\. They were due on Sunday\. Upload the file in the Numbers tab: https:\/\/app\.studojo\.com\/fellowship-growth\/ronak-x\/numbers/);
   assert.equal(c.numbers, "2026-12-12");
   // No post today (he put it up before 10 am): the reminder goes on its own, every weekday until he uploads.
   const done = posts.map((p) => (p.id === 4 ? { ...p, status: "posted", postedAt: at("2026-12-14", "09:00").toISOString() } : p));
@@ -515,7 +530,7 @@ test("last week's numbers (8 Dec 2026): due Sunday; every weekday until they upl
   const e = R.composeNumbers(snap(at("2026-12-14", "10:05"), { fellows, posts: done }), 1);
   assert.equal(e.subject, "Upload last week's LinkedIn numbers");
   assert.match(e.text, /Your LinkedIn numbers for last week \(Sun 6 Dec to Sat 12 Dec\) aren't on your fellowship page yet\. They were due on Sunday\./);
-  assert.match(e.text, /https:\/\/studojo\.com\/fellowship-growth\/ronak-x\/numbers/);
+  assert.match(e.text, /https:\/\/app\.studojo\.com\/fellowship-growth\/ronak-x\/numbers/);
   const sent = { key: "numbers:2026-12-14:1", kind: "numbers-nudge", status: "sent", creatorId: 1, scheduledFor: null, sentAt: at("2026-12-14", "10:05").toISOString(), createdAt: at("2026-12-14", "10:00").toISOString(), meta: null };
   assert.equal(R.plan(snap(at("2026-12-14", "12:00"), { fellows, posts: done, log: [sent] })).filter((x) => x.kind === "numbers-nudge").length, 0, "once a day");
   assert.deepEqual(R.plan(snap(at("2026-12-15", "10:00"), { fellows, posts: done, log: [sent] })).filter((x) => x.kind === "numbers-nudge").map((x) => x.key), ["numbers:2026-12-15:1"], "and again the next day until he uploads");
@@ -536,7 +551,7 @@ test("numbers missed 2 weeks: one email to the founder on Monday at 9 am, then a
   assert.deepEqual(R.numbersTwice(s).map((x) => [x.fellow.name, x.weeks]), [["Ronak", ["2026-12-05", "2026-12-12"]]]);
   const p = R.plan(s).filter((x) => x.kind === "numbers-twice");
   assert.equal(p[0].to.email, PRANAV.email);
-  assert.equal(p[0].email.subject, "Ronak hasn't uploaded numbers for 2 weeks");
+  assert.equal(p[0].email.subject, "Ronak missed the Sunday numbers deadline 2 weeks", "as the email says: a late upload is still an upload (12 Dec 2026 audit)");
   assert.match(p[0].email.text, /Ronak: 2 weeks\n- Sun 29 Nov to Sat 5 Dec\n- Sun 6 Dec to Sat 12 Dec/);
   assert.deepEqual(p[0].meta.misses, ["1:2026-12-05", "1:2026-12-12"]);
   const told = { key: "numbers2:2026-12-14", kind: "numbers-twice", status: "sent", creatorId: null, scheduledFor: null, sentAt: at("2026-12-14", "09:00").toISOString(), createdAt: at("2026-12-14", "09:00").toISOString(), meta: { misses: p[0].meta.misses } };
@@ -556,8 +571,8 @@ test("the 9 am report accounts for every active fellow: who had no post that day
   ];
   const posts = [post(1, 1, "2026-12-09", { status: "posted", postUrl: "https://lnkd.in/a" }), post(2, 6, "2026-12-11")];
   const r = R.plan(snap(at("2026-12-10", "09:00"), { fellows, posts })).find((x) => x.kind === "daily-report");
-  assert.match(r.email.text, /^1 of 1 fellow posted their Wed 9 Dec post\.\n6 other fellows had no post that day \(who and why, at the end\)/);
-  assert.match(r.email.text, /No post on Wed 9 Dec \(6 fellows\):/);
+  assert.match(r.email.text, /^1 of 1 fellow posted their Wed 9 Dec post\.\n5 other fellows had no post that day \(who and why, at the end\)/, "a friend isn't counted (12 Dec 2026 audit)");
+  assert.match(r.email.text, /No post on Wed 9 Dec \(5 fellows\):/);
   assert.match(r.email.text, /Stories in, no posts written yet: Tanish \(5 stories\)/);
   assert.match(r.email.text, /under 3 stories so far: Eeshani \(2 stories\)/);
   assert.match(r.email.text, /Haven't started talking to their page: Aman \(onboarding email Tue 1 Dec\)/);
@@ -677,4 +692,327 @@ test("10:30 pm: the founder hears whether Vanshika wrote what she was asked for 
   const none = R.plan(snap(at("2026-12-16", "22:30"), { fellows, posts })).find((x) => x.kind === "vanshika-check");
   assert.equal(none.email, undefined);
   assert.equal(none.skip, "Vanshika wasn't asked for posts in the last day");
+});
+
+// ---------------------------------------------------------------- 12 Dec 2026 audit fixes (made-up names only)
+const SERVER = () => readFileSync(new URL("../app/lib/fellowship-reminders.server.ts", import.meta.url), "utf8");
+const logRow = (key, kind, status, o = {}) => ({ key, kind, status, creatorId: null, scheduledFor: null, sentAt: null, createdAt: o.sentAt ?? o.scheduledFor ?? "2026-12-01T00:00:00.000Z", meta: null, ...o });
+
+test("audit 1: 'send reminder' only on a clear yes; any no blocks it; quoted text never counts", () => {
+  for (const yes of ["send reminder", "Send reminders", "send", "yes send", "Yes, send them.", "yes remind them", "send reminder ✅", "Please send reminders now", "ok send\n\nThanks\nFounder"]) {
+    assert.equal(R.asksForReminder(yes), true, yes);
+  }
+  for (const no of ["don’t send reminder", "don't send reminder", "Do not send", "no reminder needed", "No, I'll remind them myself", "Yes they posted, leave it",
+    "yes", "ok thanks", "send reminder to Asha only", "not now", "send reminder\nactually no", "Wait, don't send"]) {
+    assert.equal(R.asksForReminder(no), false, no);
+  }
+  const quoted = [
+    "ok\n\n---- On Tue, 01 Dec 2026 09:00:00 +0530 Studojo <alerts@example.com> wrote ----\nReply \"send reminder\" to send them now instead.",
+    "ok\n\n-----Original Message-----\nReply \"send reminder\" to send them now instead.",
+    "ok\n\nFrom: Studojo <alerts@example.com>\nSent: Tuesday, 1 December 2026 9:00 AM\nReply \"send reminder\"",
+    "ok\n________________________________\nReply \"send reminder\"",
+    "ok\n\nOn Tue, 1 Dec 2026 at 09:00, Studojo\n<alerts@example.com> wrote:\n\nReply \"send reminder\"",
+    "ok\n\nOn Tue, 1 Dec 2026 at 09:00, Team\nStudojo <alerts@example.com>\nwrote:\nReply \"send reminder\"",
+    "ok\n\nOn Tue, 1 Dec 2026, Studojo wrote:\nsend reminder",
+  ];
+  for (const q of quoted) {
+    assert.equal(R.replyText(q), "ok", q);
+    assert.equal(R.asksForReminder(q), false, q);
+  }
+  // An HTML-only reply: the quote is in a blockquote (or Gmail's quote block), which loses its ">" with the tags.
+  const html = (inner) => R.parseMessage(["Subject: Re: Posting report: Mon 30 Nov", "Content-Type: text/html", "", inner].join("\r\n")).text;
+  assert.equal(R.replyText(html('<div>ok thanks</div><blockquote>Reply "send reminder" to send them now instead.</blockquote>')), "ok thanks");
+  assert.equal(R.asksForReminder(html('<div>ok</div><div class="gmail_quote"><div>send reminder</div></div>')), false);
+  assert.equal(R.asksForReminder(html('<div>send reminder</div><blockquote>anything</blockquote>')), true);
+});
+
+test("audit 2: the 2-missed email counts posts, not days, and agrees with the report (judged at 9 am the next day)", () => {
+  const tara = fellow(41, "Tara Menon");
+  // Thu 10 Dec post, missed, moved to Fri; missed again, moved to Mon 14; posted on Saturday at 8:30 am, before Friday's 9 am report.
+  const moved = (extra = {}) => post(70, 41, "2026-12-14", { missedFrom: ["2026-12-10", "2026-12-11"], ...extra });
+  const early = moved({ status: "posted", postedAt: at("2026-12-12", "08:30").toISOString(), postUrl: "https://lnkd.in/t" });
+  const satReport = R.plan(snap(at("2026-12-12", "09:00"), { fellows: [tara], posts: [early] })).find((x) => x.kind === "daily-report");
+  assert.match(satReport.email.text, /^1 of 1 fellow posted their Fri 11 Dec post\./, "up by the report's cutoff: posted");
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-12", "09:00"), { fellows: [tara], posts: [early] })), [], "so the alert counts Thursday only: 1, no email");
+  assert.equal(R.plan(snap(at("2026-12-12", "09:00"), { fellows: [tara], posts: [early] })).find((x) => x.kind === "missed-twice").skip, "Nobody has missed 2 posts");
+  // Posted after 9 am: missed on Thursday and Friday, still one post. The report says where it came from.
+  const late = moved({ status: "posted", postedAt: at("2026-12-12", "10:00").toISOString() });
+  const lateReport = R.composeReport(R.reportOn(snap(at("2026-12-12", "10:30"), { fellows: [tara], posts: [late] }), "2026-12-11"), "2026-12-11");
+  assert.match(lateReport.text, /^0 of 1 fellow posted their Fri 11 Dec post\.\n\nNot posted:\n- Tara Menon: "Post 70" \(from Thu 10 Dec, still not up\)/);
+  const m = R.missedTwice(snap(at("2026-12-12", "10:30"), { fellows: [tara], posts: [late, post(71, 41, "2026-12-09")] }));
+  assert.deepEqual(m.map((x) => x.misses.map((y) => [y.post.id, y.days])), [[[71, ["2026-12-09"]], [70, ["2026-12-10", "2026-12-11"]]]], "2 posts, not 3 days");
+  // Moved after midnight and posted before 9 am: it's Thursday's post, never Friday's too.
+  const quick = post(72, 41, "2026-12-11", { missedFrom: ["2026-12-10"], status: "posted", postedAt: at("2026-12-11", "00:40").toISOString() });
+  assert.match(R.plan(snap(at("2026-12-11", "09:00"), { fellows: [tara], posts: [quick] })).find((x) => x.kind === "daily-report").email.text, /^1 of 1 fellow posted their Thu 10 Dec post/);
+  assert.equal(R.plan(snap(at("2026-12-12", "09:00"), { fellows: [tara], posts: [quick] })).find((x) => x.kind === "daily-report").skip, "Nobody had a post due Fri 11 Dec");
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-14", "09:00"), { fellows: [tara], posts: [quick, post(73, 41, "2026-12-11")] })), []);
+  // The same post told once is never counted again, whatever day it's missed on next.
+  const told = logRow("missed2:2026-12-12", "missed-twice", "sent", { sentAt: at("2026-12-12", "09:00").toISOString(), meta: { misses: ["71:2026-12-09", "70:2026-12-10"], postIds: [71, 70] } });
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-15", "09:00"), { fellows: [tara], posts: [post(70, 41, "2026-12-15", { missedFrom: ["2026-12-10", "2026-12-11", "2026-12-14"] }), post(71, 41, "2026-12-09"), post(74, 41, "2026-12-14")], log: [told] })), []);
+});
+
+test("audit 3: paused days, posts waiting for the team's approval and retired posts are never misses", () => {
+  const back = fellow(42, "Uma Joshi", { pausedThrough: "2026-12-08" }); // a pause that ended yesterday
+  const waits = fellow(43, "Vikram Shah");
+  const posts = [post(80, 42, "2026-12-08"), post(81, 43, "2026-12-09", { rewriteBody: "My own version", rewriteAt: at("2026-12-08", "20:00").toISOString() }), post(82, 43, "2026-12-08", { status: "retired" })];
+  const s = (t) => snap(at("2026-12-09", t), { fellows: [back, waits], posts });
+  // Uma: no missed-post email about her paused day; in the report as paused, not "Not posted".
+  assert.deepEqual(R.openAsks(s("10:00")), []);
+  assert.equal(R.plan(s("10:00")).filter((x) => x.kind === "fellow-missed").length, 0);
+  const rep = R.plan(s("09:00")).find((x) => x.kind === "daily-report");
+  assert.doesNotMatch(rep.email.text, /Not posted/);
+  assert.match(rep.email.text, /Paused or left out: Uma Joshi \(paused until Tue 8 Dec, "Post 80" not up\)/);
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-10", "09:00"), { fellows: [back], posts: [...posts, post(83, 42, "2026-12-09")] })), [], "only Wednesday counts for her");
+  assert.equal(R.plan(snap(at("2026-12-08", "21:00"), { fellows: [back], posts })).find((x) => x.kind === "wa-list").skip, "Every fellow with a post today has posted");
+  // Vikram's post is locked while his version waits: no "Your post for today is ready", not on the 9 pm list, not missed.
+  assert.equal(R.plan(s("10:00")).filter((x) => x.kind === "fellow-day" && x.creatorId === 43).length, 0);
+  assert.equal(R.composeFellow(s("10:00"), "fellow-day", 43), null);
+  assert.equal(R.plan(s("21:00")).find((x) => x.kind === "wa-list").skip, "Every fellow with a post today has posted");
+  const next = R.plan(snap(at("2026-12-10", "09:00"), { fellows: [back, waits], posts })).find((x) => x.kind === "daily-report");
+  assert.match(next.email.text, /^0 of 0 fellows posted their Wed 9 Dec post\./);
+  assert.match(next.email.text, /Waiting for you or Vanshika to approve their own version, so it can't go up yet \(not counted as missed\):\n- Vikram Shah: "Post 81"/);
+  assert.deepEqual(R.openAsks(snap(at("2026-12-10", "10:00"), { fellows: [back, waits], posts })), []);
+  assert.deepEqual(R.missedTwice(snap(at("2026-12-11", "09:00"), { fellows: [waits], posts: [...posts, post(84, 43, "2026-12-10")] })), []);
+  // A retired post (the queue's old backlog) is never due, missed, named or counted as written.
+  assert.doesNotMatch(R.plan(s("09:00")).find((x) => x.kind === "daily-report").email.text, /Post 82/);
+  assert.equal(R.weekNeeds(snap(at("2026-12-05", "10:00"), { fellows: [waits], posts: [post(85, 43, "2026-12-09", { status: "retired" })] }), "2026-12-09")[0].written, 0);
+  // Moves the queue made for a paused fellow or a waiting post aren't read as misses.
+  assert.match(SERVER(), /if \(m\.why === "missed" \|\| \(m\.why == null && /);
+});
+
+test("audit 4: a failed email is tried again at most 3 times, and one that may have gone is never sent again in a new window", () => {
+  const t0 = new Date("2026-12-12T04:30:00Z"), plus = (min) => new Date(t0.getTime() + min * 60000);
+  const a = R.nextTry({ attempts: 1, firstTryAt: t0, unsure: false, fail: "server", now: t0 });
+  assert.deepEqual(a, { retryAt: plus(1), freshWindow: false, unsure: false }, "a 5xx: again in a minute, the same request (Azure answers for the first if it went)");
+  assert.deepEqual(R.nextTry({ attempts: 1, firstTryAt: t0, unsure: false, fail: "unsure", now: t0 }), { retryAt: plus(1), freshWindow: false, unsure: true });
+  assert.match(R.nextTry({ attempts: 2, firstTryAt: t0, unsure: true, fail: "unsure", now: plus(3.5) }).giveUp, /may have gone; not sent again/, "past Azure's window: never again");
+  assert.match(R.nextTry({ attempts: 2, firstTryAt: t0, unsure: true, fail: "server", now: plus(3.5) }).giveUp, /may have gone/, "an earlier try with no answer is never sent in a new window");
+  assert.deepEqual(R.nextTry({ attempts: 1, firstTryAt: t0, unsure: false, fail: "busy", now: t0 }), { retryAt: plus(10), freshWindow: true, unsure: false }, "429: Azure repeats its answer inside the window, so wait it out");
+  assert.deepEqual(R.nextTry({ attempts: 2, firstTryAt: t0, unsure: false, fail: "down", now: plus(2) }), { retryAt: plus(12), freshWindow: true, unsure: false }, "backoff: 1 minute, then 10");
+  assert.match(R.nextTry({ attempts: 3, firstTryAt: t0, unsure: false, fail: "server", now: plus(12) }).giveUp, /Tried 3 times/);
+  assert.match(R.nextTry({ attempts: 1, firstTryAt: t0, unsure: false, fail: "final", now: t0 }).giveUp, /refused/);
+  assert.equal(R.SEND_ATTEMPTS, 3);
+  assert.deepEqual([202, 409, 412, 429, 408, 503, 400, 401].map(R.sendOutcome), ["ok", "ok", "stale", "busy", "busy", "server", "final", "final"]);
+  assert.deepEqual(["ENOTFOUND", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "ECONNRESET", null].map(R.noAnswer), ["down", "down", "down", "unsure", "unsure", "unsure"]);
+  const src = SERVER();
+  assert.match(src, /const next = R\.nextTry\(\{ attempts: t\.attempts, firstTryAt: rep\.firstSent, unsure: t\.unsure, fail: r\.fail \?\? "unsure"/, "team emails retry");
+  assert.match(src, /WHERE audience = 'team' AND status = 'queued' AND mode = \$\{st\.mode\} AND scheduled_for <= \$\{now\}/, "retries picked up under the current switch");
+  assert.match(src, /const retried = await retryTeam\(st, now\)/);
+});
+
+test("audit 5: each inbox is read on its own, headers and text only, capped; one bad message keeps what came before", () => {
+  const src = SERVER();
+  assert.match(src, /UID FETCH \$\{uid\} \(BODY\.PEEK\[HEADER\]<0\.\$\{MAX_HEADER\}> BODY\.PEEK\[TEXT\]<0\.\$\{MAX_TEXT\}>\)/);
+  assert.doesNotMatch(src, /BODY\.PEEK\[\]/, "never the whole message, attachments and all");
+  assert.match(src, /fellows\.push\(\.\.\.\(await read\("studojo@gmail\.com", q\)\)\)/);
+  assert.match(src, /if \(infoReady\(\)\) fellows\.push\(\.\.\.\(await read\("info@studojo\.com", q, "info"\)\)/);
+  assert.match(src, /const read = async \(label: string, search: string, box: keyof typeof INBOXES = "gmail"\) => \{\n    try \{/, "each inbox in its own try");
+  assert.match(src, /error = `Message \$\{uid\}: \$\{\(e as Error\)\.message\}`;\n        break;/);
+  assert.match(src, /Date\.now\(\) - this\.lastData > 20000/, "waits on silence, not on a big message still arriving");
+});
+
+test("audit 6: one email a fellow a day; the first carries everything due (missed post, nudge, numbers, a team warning)", () => {
+  // Wed 9 Dec. Neha missed Tuesday's post, has no post today, is still onboarding and owes last week's numbers.
+  const neha = fellow(44, "Neha Kulkarni", { onboardingMailAt: at("2026-12-05", "10:00").toISOString(), talkedAt: null, uploads: [] });
+  const posts = [post(90, 44, "2026-12-08"), post(91, 44, "2026-12-03", { status: "posted", postedAt: at("2026-12-03", "12:00").toISOString() })];
+  const s = (t, log = []) => snap(at("2026-12-09", t), { fellows: [neha], posts, log });
+  const ten = R.plan(s("10:00")).filter((x) => x.audience === "fellows");
+  assert.deepEqual(ten.map((x) => x.kind), ["fellow-missed"], "the missed post only: no numbers email beside it");
+  const c = R.composeFellow(s("10:00"), "fellow-missed", 44, "2026-12-08");
+  assert.equal(c.email.subject, "Your post for Tuesday isn't up yet");
+  assert.match(c.email.text, /One more thing: you haven't started talking to your fellowship page yet\./);
+  assert.equal(c.email.text.match(/LinkedIn numbers/g).length, 1, "the numbers line once");
+  assert.equal(c.onboard, true);
+  assert.equal(c.numbers, "2026-12-05");
+  assert.deepEqual(c.carried, ["fellow-missed", "onboard-nudge", "numbers-nudge"]);
+  // Queued or gone: nothing more for her that day, not even the 11 am nudge.
+  const queued = logRow("fellow-missed:2026-12-08:44", "fellow-missed", "queued", { creatorId: 44, scheduledFor: at("2026-12-09", "10:00").toISOString(), meta: { reportDate: "2026-12-08" } });
+  assert.equal(R.plan(s("11:00", [queued])).filter((x) => x.audience === "fellows").length, 0);
+  const sent = { ...queued, status: "sent", sentAt: at("2026-12-09", "10:05").toISOString() };
+  assert.equal(R.plan(s("11:00", [sent])).filter((x) => x.audience === "fellows").length, 0);
+  // The next day the nudge goes again.
+  assert.deepEqual(R.plan(snap(at("2026-12-10", "11:00"), { fellows: [neha], posts: [], log: [sent] })).filter((x) => x.audience === "fellows").map((x) => x.kind), ["onboard-nudge"]);
+  // A team warning queued for today is her email for today; anything else rides in it.
+  const warning = logRow("warning:44", "fellow-warning", "queued", { creatorId: 44, scheduledFor: at("2026-12-09", "09:00").toISOString(), subject: "A note from the team", body: "Hi Neha,\n\nPlease post this week.\n\nTeam Studojo" });
+  assert.equal(R.plan(s("10:00", [warning])).filter((x) => x.audience === "fellows").length, 0);
+  const w = R.composeFellowMail(s("10:00", [warning]), "fellow-warning", 44, { warnings: [{ subject: warning.subject, text: warning.body }] });
+  assert.equal(w.email.subject, "A note from the team");
+  assert.match(w.email.text, /^Hi Neha,\n\nPlease post this week\.\n\nYour post for Tuesday, "Post 90", isn't up on LinkedIn yet\./);
+  assert.equal(w.email.text.match(/Hi Neha,/g).length, 1);
+  assert.equal(w.email.text.match(/Team Studojo/g).length, 1);
+  assert.deepEqual(w.merged, ["2026-12-08"]);
+  assert.ok(w.carried.includes("fellow-warning") && w.carried.includes("fellow-missed"));
+  // The server keeps it to one a day even when two were queued, and marks what an email carried as done.
+  const src = SERVER();
+  assert.match(src, /AND status IN \('sent', 'preview'\) AND sent_at >= \$\{R\.istAt\(today, 0\)\} LIMIT 1/);
+  assert.match(src, /ON CONFLICT \(key\) DO UPDATE SET status = 'merged', error = EXCLUDED\.error, sent_at = EXCLUDED\.sent_at\n    WHERE fellowship_reminder_log\.status = 'queued'/);
+  assert.match(src, /if \(c\.numbers && kind !== "numbers-nudge"\) await markMerged/);
+});
+
+test("audit 7: out-of-office and other automatic answers are not replies", () => {
+  const h = (o) => ({ from: "Asha <asha@example.com>", subject: "Re: Your post for today", ...o });
+  assert.equal(R.isAutoReply(h({})), false);
+  assert.equal(R.isAutoReply(h({ "auto-submitted": "no" })), false);
+  assert.equal(R.isAutoReply(h({ "auto-submitted": "auto-replied" })), true);
+  assert.equal(R.isAutoReply(h({ "x-autoreply": "yes" })), true);
+  assert.equal(R.isAutoReply(h({ "x-autorespond": "" })), true);
+  for (const p of ["bulk", "auto_reply", "junk", "list"]) assert.equal(R.isAutoReply(h({ precedence: p })), true, p);
+  for (const sub of ["Automatic reply: Your post for today", "Out of Office: Your post for today", "Auto-Reply: away", "Undeliverable: Your post for today"]) assert.equal(R.isAutoReply(h({ subject: sub })), true, sub);
+  assert.equal(R.isAutoReply(h({ from: "Mail Delivery Subsystem <mailer-daemon@example.com>" })), true);
+  assert.equal((SERVER().match(/R\.isAutoReply\(parsed\.headers\)/g) ?? []).length, 2, "the founder's replies and fellows' both");
+});
+
+test("audit 8: a reply's sender is matched by the exact address", () => {
+  assert.equal(R.addressOf("Asha Rao <Asha@Example.com>"), "asha@example.com");
+  assert.equal(R.addressOf("asha@example.com"), "asha@example.com");
+  assert.equal(R.addressOf('"asha@example.com" <someone.else@example.org>'), "someone.else@example.org", "the display name doesn't count");
+  assert.notEqual(R.addressOf("Nasha <nasha@example.com>"), "asha@example.com", "includes() matched this");
+  const src = SERVER();
+  assert.match(src, /const w = watch\.find\(\(x\) => x\.email\.trim\(\)\.toLowerCase\(\) === from\)/);
+  assert.match(src, /R\.addressOf\(parsed\.headers\.from\) !== snap\.team\.pranav\.email\.trim\(\)\.toLowerCase\(\)/);
+  assert.doesNotMatch(src, /from\.includes\(/);
+});
+
+test("audit 9: every Azure send carries a repeatable-request id (stable per log row) and its first-sent time", () => {
+  const id = R.repeatId("fellow-day:2026-12-09:44#1201");
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(R.repeatId("fellow-day:2026-12-09:44#1201"), id, "the same row, the same id on every try");
+  assert.notEqual(R.repeatId("fellow-day:2026-12-09:44#1202"), id);
+  const src = SERVER();
+  assert.match(src, /"repeatability-request-id": rep\.id, "repeatability-first-sent": rep\.firstSent\.toUTCString\(\)/);
+  assert.match(src, /const repeatOf = \(storedKey: string, id: number, firstTryAt: unknown\): Repeat => \(\{ id: R\.repeatId\(`\$\{storedKey\}#\$\{id\}`\)/);
+  assert.match(src, /first_try_at = COALESCE\(first_try_at, \$\{now\}\)/, "the window starts at the first try and is kept for repeats");
+});
+
+test("audit 10: only rows queued under the current switch go, and the switch is read again right before each send", () => {
+  const src = SERVER();
+  assert.match(src, /WHERE audience = 'fellows' AND status = 'queued' AND mode = \$\{st\.mode\} AND scheduled_for <= \$\{now\}/);
+  assert.match(src, /const mode = await currentMode\(\);\n  if \(mode !== st\.mode\) return \{ ok: false, aborted: true/);
+  assert.match(src, /if \(\(await currentMode\(\)\) !== st\.mode\) return \{ mode: st\.mode, ran: true, switched: true, done \}/, "nothing more is queued under the old setting");
+});
+
+test("audit 11: enough log history that the numbers alert never repeats a week", () => {
+  assert.match(SERVER(), /WHERE created_at > now\(\) - interval '42 days' OR status IN/);
+  const lee = fellow(45, "Lee Fernandes", { uploads: [] });
+  const up = (id, day) => post(id, 45, day, { status: "posted", postedAt: at(day, "19:00").toISOString() });
+  const posts = [up(1, "2026-11-18"), up(2, "2026-11-25"), up(3, "2026-12-02"), up(4, "2026-12-09")];
+  const told = logRow("numbers2:2026-11-30", "numbers-twice", "sent", { sentAt: at("2026-11-30", "09:00").toISOString(), meta: { misses: ["45:2026-11-21", "45:2026-11-28"] } });
+  assert.deepEqual(R.numbersTwice(snap(at("2026-12-14", "09:00"), { fellows: [lee], posts, log: [told] })).map((x) => x.weeks), [["2026-12-05", "2026-12-12"]], "weeks told 2 weeks ago aren't told again");
+});
+
+test("audit 12: 'send reminder' confirms only who is actually emailed, and why the others aren't", () => {
+  const now = at("2026-12-09", "11:00");
+  const fellows = [fellow(46, "Asha Rao"), fellow(47, "Bilal Khan", { email: null }), fellow(48, "Chandni Mehta", { skip: true }), fellow(49, "Dhruv Sen"), fellow(50, "Esha Iyer"), fellow(51, "Farhan Ali")];
+  const posts = [46, 47, 48, 49, 50].map((id) => post(id, id, "2026-12-08")).concat(post(51, 51, "2026-12-08", { status: "posted" }));
+  const log = [
+    logRow("fellow-missed:2026-12-08:49", "fellow-missed", "sent", { creatorId: 49, sentAt: at("2026-12-09", "10:05").toISOString() }),
+    logRow("fellow-day:2026-12-09:50", "fellow-day", "sent", { creatorId: 50, sentAt: at("2026-12-09", "10:10").toISOString() }),
+  ];
+  const s = snap(now, { fellows, posts, log });
+  const t = R.reminderTargets(s, "2026-12-08");
+  const names = (xs) => xs.map((f) => f.name);
+  assert.deepEqual([names(t.send), names(t.noEmail), names(t.paused), names(t.already), names(t.tomorrow)], [["Asha Rao"], ["Bilal Khan"], ["Chandni Mehta"], ["Dhruv Sen"], ["Esha Iyer"]]);
+  const ack = R.composeReplyAck("2026-12-08", t).text;
+  assert.match(ack, /^Done\. Reminder emails are going out to Asha Rao, one at a time/);
+  assert.match(ack, /Esha Iyer already had an email from us today \(one a day\), so the reminder goes in tomorrow's email\./);
+  assert.match(ack, /Already reminded about Tue 8 Dec: Dhruv Sen\./);
+  assert.match(ack, /No email address on file for Bilal Khan, so no reminder email: message them on WhatsApp\./);
+  assert.match(ack, /Left out on your request: Chandni Mehta\./);
+  // The only one who didn't post has no email: never "everyone has posted".
+  const only = R.composeReplyAck("2026-12-08", R.reminderTargets(snap(now, { fellows: [fellows[1], fellows[5]], posts }), "2026-12-08")).text;
+  assert.match(only, /^No reminder is going out now\.\n\nNo email address on file for Bilal Khan/);
+  assert.doesNotMatch(only, /has posted it since/);
+  assert.match(R.composeReplyAck("2026-12-08", R.reminderTargets(snap(now, { fellows: [fellows[5]], posts }), "2026-12-08")).text, /^Everyone who had a post on Tue 8 Dec has posted it since/);
+  assert.match(SERVER(), /creatorIds: \[\.\.\.t\.send, \.\.\.t\.tomorrow\]\.map\(\(f\) => f\.id\)/);
+});
+
+test("audit 13: a fellow's reply is labelled by the email it answers, and only a reply to a sequence's email stops it", () => {
+  const sent = [
+    { key: "onboard:2026-12-07:52", kind: "onboard-nudge", subject: R.ONBOARD_SUBJECT, sentAt: at("2026-12-07", "11:00").toISOString(), carried: ["onboard-nudge"] },
+    { key: "fellow-day:2026-12-08:52", kind: "fellow-day", subject: "Your post for today", sentAt: at("2026-12-08", "10:00").toISOString(), carried: ["fellow-day", "onboard-nudge"] },
+    { key: "fellow-day:2026-12-09:52", kind: "fellow-day", subject: "Your post for today", sentAt: at("2026-12-09", "10:00").toISOString(), carried: ["fellow-day"] },
+  ];
+  const which = (subject, t) => R.replyWhich(R.repliedTo(subject, sent, Date.parse(at(...t).toISOString())));
+  assert.equal(which(`Re: ${R.ONBOARD_SUBJECT}`, ["2026-12-09", "12:00"]), "onboard");
+  assert.equal(which("RE: Your post for today", ["2026-12-08", "15:00"]), "onboard", "the post email that carried the onboarding line");
+  assert.equal(which("Re: Your post for today", ["2026-12-09", "15:00"]), "other", "a plain post email stops nothing");
+  assert.equal(which("Re: Something else", ["2026-12-09", "15:00"]), "other");
+  assert.equal(which("A question about my page", ["2026-12-09", "15:00"]), "other", "a new email, not a reply");
+  assert.equal(R.repliedTo("Fwd: Your post for today", sent), null);
+  const e = R.composeOnboardAlert({ name: "Gauri Nair" }, "Will do", "onboard", "Re: Your post for today");
+  assert.equal(e.subject, `Gauri Nair replied to "Your post for today" (with the dashboard reminder)`);
+  assert.equal(R.composeOnboardAlert({ name: "Gauri Nair" }, "ok", "onboard", `Re: ${R.ONBOARD_SUBJECT}`).subject, "Gauri Nair replied to the dashboard reminder");
+  // A reply recorded for one sequence doesn't stop the other.
+  const g = fellow(52, "Gauri Nair", { talkedAt: at("2026-11-10", "12:00").toISOString(), lastStoryAt: at("2026-11-20", "12:00").toISOString(), lastWrittenAt: at("2026-11-25", "12:00").toISOString(), onboardingMailAt: null });
+  const onboardReply = logRow("onboard-reply:x", "onboard-reply", "received", { creatorId: 52, createdAt: at("2026-11-30", "18:00").toISOString(), meta: { text: "ok", which: "onboard" } });
+  assert.equal(R.refill(snap(at("2026-12-01", "11:00"), { fellows: [g], posts: [post(92, 52, "2026-12-02")], log: [onboardReply] }), g).active, true);
+  const src = SERVER();
+  assert.match(src, /const which = R\.replyWhich\(answered\);/);
+  assert.match(src, /WHERE kind = \$\{`\$\{which\}-nudge`\} AND creator_id = \$\{w\.id\} AND status = 'queued'/, "only that sequence's waiting email is dropped");
+  assert.match(src, /meta = COALESCE\(meta, '\{\}'::jsonb\) \|\| \$\{JSON\.stringify\(\{ carried: c\.carried \}\)\}::jsonb/, "each sent email records what it carried");
+});
+
+test("audit 14: the report's no-post section never counts friends, sees drafts, and counts reminders only for fellows with an email", () => {
+  const fellows = [
+    fellow(53, "Hari Das"), fellow(54, "Isha Bose", { email: null }),
+    fellow(55, "Jaya Pillai", { friend: true }), fellow(56, "Kabir Roy", { friend: true }),
+    fellow(57, "Lata Rao", { talkedAt: "2026-11-01T05:00:00Z", stories: 6 }),
+  ];
+  const posts = [post(100, 53, "2026-12-08"), post(101, 54, "2026-12-08"), post(102, 55, "2026-12-08", { status: "posted", postedAt: at("2026-12-08", "12:00").toISOString() }), post(103, 56, "2026-12-08")];
+  const drafts = [{ id: 9, creatorId: 57, title: "Draft", due: "2026-12-11", status: "review" }];
+  const text = R.plan(snap(at("2026-12-09", "09:00"), { fellows, posts, drafts })).find((x) => x.kind === "daily-report").email.text;
+  assert.match(text, /^0 of 2 fellows posted their Tue 8 Dec post\.\n1 other fellow had no post that day/);
+  assert.match(text, /No post on Tue 8 Dec \(1 fellow\):\nNext post on a later day: Lata Rao \(next Fri 11 Dec, not approved yet\)/, "a draft waiting for approval is a post on its way, not 'no posts written'");
+  assert.match(text, /Friend of the team, no reminders: Jaya Pillai \(posted\), Kabir Roy \(post not up: "Post 103"\)$/);
+  assert.match(text, /The 1 fellow who didn't post gets a reminder email/);
+  assert.match(text, /No reminder email to Isha Bose: no email address on file\./);
+});
+
+test("audit 15: the numbers alert's subject says what the email says", () => {
+  const items = [{ fellow: fellow(58, "Mira Das"), weeks: ["2026-12-05", "2026-12-12"] }, { fellow: fellow(59, "Nikhil Rao"), weeks: ["2026-12-05", "2026-12-12"] }];
+  assert.equal(R.composeNumbersTwice(items.slice(0, 1)).subject, "Mira Das missed the Sunday numbers deadline 2 weeks");
+  assert.equal(R.composeNumbersTwice(items).subject, "2 fellows missed the Sunday numbers deadline 2 or more weeks");
+  assert.match(R.composeNumbersTwice(items).text, /missed the Sunday deadline/);
+});
+
+test("audit 16: a fellow with no stories but a post ready is never told nothing can be written for them", () => {
+  const omar = fellow(60, "Omar Sheikh", { onboardingMailAt: at("2026-12-07", "10:00").toISOString(), talkedAt: null });
+  const s = snap(at("2026-12-09", "10:00"), { fellows: [omar], posts: [post(110, 60, "2026-12-09", { kind: "studojo" })] });
+  const c = R.composeFellow(s, "fellow-day", 60);
+  assert.match(c.email.text, /Your post for today, "Post 110", is ready/);
+  assert.match(c.email.text, /One more thing: you haven't started talking to your fellowship page yet\. .*Your next posts are written from what you tell it\./);
+  assert.doesNotMatch(c.email.text, /nothing can be written for you/);
+  // On its own too, while a post is written ahead.
+  const own = R.composeOnboard(snap(at("2026-12-09", "11:00"), { fellows: [omar], posts: [post(111, 60, "2026-12-10")] }), 60);
+  assert.doesNotMatch(own.text, /nothing can be written for you/);
+  assert.match(R.composeOnboard(snap(at("2026-12-09", "11:00"), { fellows: [omar] }), 60).text, /nothing can be written for you until you do/, "with nothing written, it's true");
+});
+
+test("audit 17: fellow page links go to app.studojo.com", () => {
+  assert.equal(R.PAGE_BASE, "https://app.studojo.com/fellowship-growth/");
+  assert.equal(R.pageUrl({ slug: "omar-x" }), "https://app.studojo.com/fellowship-growth/omar-x");
+  assert.equal(R.numbersUrl({ slug: "omar-x" }), "https://app.studojo.com/fellowship-growth/omar-x/numbers");
+  const ugc = readFileSync(new URL("../app/lib/ugc-creators.server.ts", import.meta.url), "utf8");
+  assert.match(ugc, /`https:\/\/app\.studojo\.com\/fellowship-growth\/\$\{slug\}`/, "the same as studentLink");
+});
+
+test("audit 18: wording: missed days in order and plural, '1 fellow hasn't', greetings without initials or emoji", () => {
+  assert.equal(R.firstName("K. Priya"), "Priya");
+  assert.equal(R.firstName("K Priya"), "Priya");
+  assert.equal(R.firstName("✨"), "there");
+  assert.equal(R.firstName("✨ Asha ✨"), "Asha");
+  assert.equal(R.firstName(""), "there");
+  assert.equal(R.firstName("Dr. Meera Iyer"), "Meera");
+  assert.equal(R.firstName("प्रिया शर्मा"), "प्रिया");
+  assert.equal(R.firstName("ASHA RAO"), "Asha");
+  const pia = fellow(61, "✨", { email: "pia@example.com" });
+  // Wed 9 Dec, 11 am: the founder asked about Monday and Tuesday; Pia has no post today.
+  const ask = (d) => logRow(`reply:${d}`, "reminder-request", "received", { createdAt: at("2026-12-09", "10:30").toISOString(), meta: { reportDate: d, creatorIds: [61] } });
+  const s = snap(at("2026-12-09", "11:00"), { fellows: [pia], posts: [post(120, 61, "2026-12-08"), post(121, 61, "2026-12-07")], log: [ask("2026-12-08"), ask("2026-12-07")] });
+  const c = R.composeFellow(s, "fellow-missed", 61, "2026-12-08");
+  assert.match(c.email.text, /^Hi there,\n\nYour posts for Monday and Tuesday, "Post 121" and "Post 120", aren't up on LinkedIn yet\. They're still on your fellowship page\./);
+  assert.equal(c.email.subject, "Your posts that aren't up yet");
+  assert.deepEqual(c.merged, ["2026-12-07"]);
+  const wa = R.plan(snap(at("2026-12-09", "21:00"), { fellows: [fellow(62, "Ravi Kumar")], posts: [post(122, 62, "2026-12-09")] })).find((x) => x.kind === "wa-list");
+  assert.equal(wa.email.subject, "9 pm WhatsApp: 1 fellow hasn't posted today");
 });
