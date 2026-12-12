@@ -156,20 +156,20 @@ export async function loadSnapshot(now = new Date(), team?: R.Team | null, mode?
   }));
   const posts: R.PostRow[] = (await rows(sql`
     SELECT p.id, p.creator_id, p.title, p.kind, to_char(p.due_date, 'YYYY-MM-DD') AS due, p.status, p.post_url, p.rewrite_body, p.rewrite_at,
-      p.posted_at, p.impressions, p.review->'moved' AS moved
+      p.posted_at, p.impressions, p.review->'moved' AS moved, p.created_at
     FROM ugc_creator_posts p JOIN ugc_creators c ON c.id = p.creator_id
     WHERE c.status = 'active' AND ((p.due_date BETWEEN ${from}::date AND ${to}::date) OR (p.planned_due BETWEEN ${from}::date AND ${to}::date)
       OR p.rewrite_body IS NOT NULL OR (p.status = 'posted' AND p.posted_at > now() - interval '35 days'))
   `)).map((r) => ({
     id: Number(r.id), creatorId: Number(r.creator_id), title: String(r.title ?? ""), due: String(r.due), status: String(r.status),
     postUrl: str(r.post_url), rewriteBody: str(r.rewrite_body), rewriteAt: iso(r.rewrite_at),
-    kind: str(r.kind) ?? "personal", postedAt: iso(r.posted_at), impressions: r.impressions == null ? null : Number(r.impressions), missedFrom: missedFrom(r.moved),
+    kind: str(r.kind) ?? "personal", postedAt: iso(r.posted_at), impressions: r.impressions == null ? null : Number(r.impressions), missedFrom: missedFrom(r.moved), createdAt: iso(r.created_at),
   }));
   const drafts: R.DraftRow[] = (await rows(sql`
-    SELECT d.id, d.creator_id, d.title, to_char(d.due_date, 'YYYY-MM-DD') AS due, d.status
+    SELECT d.id, d.creator_id, d.title, to_char(d.due_date, 'YYYY-MM-DD') AS due, d.status, d.created_at
     FROM ugc_creator_drafts d JOIN ugc_creators c ON c.id = d.creator_id
     WHERE c.status = 'active' AND d.due_date BETWEEN ${R.addDays(today, -1)}::date AND ${to}::date
-  `)).map((r) => ({ id: Number(r.id), creatorId: Number(r.creator_id), title: String(r.title ?? ""), due: String(r.due), status: String(r.status) }));
+  `)).map((r) => ({ id: Number(r.id), creatorId: Number(r.creator_id), title: String(r.title ?? ""), due: String(r.due), status: String(r.status), createdAt: iso(r.created_at) }));
   const log: R.LogRow[] = (await rows(sql`
     SELECT key, kind, status, creator_id, scheduled_for, sent_at, created_at, meta FROM fellowship_reminder_log
     WHERE created_at > now() - interval '21 days' OR status IN ('queued', 'sending', 'received') OR kind = 'approval'

@@ -90,27 +90,33 @@ test("safety net at 10 am: posts due in the next 2 days waiting for approval, to
   assert.ok(none.skip && !none.email);
 });
 
-test("Saturday 10 am to Vanshika only: who still needs posts for next week, against their own plan", () => {
+test("Saturday 10 am to Vanshika, with a copy to the founder: who still needs posts for next week, against their own plan", () => {
   const s = snap(at("2026-12-05", "10:00"), {
     fellows: [fellow(1, "Sara"), fellow(2, "Ronak", { postsPerWeek: 3 }), fellow(3, "Mitra", { friend: true, postsPerWeek: 2, talkedAt: "2026-11-20T05:00:00Z" })],
     posts: [post(1, 1, "2026-12-07"), post(2, 1, "2026-12-08"), post(3, 2, "2026-12-07"), post(4, 2, "2026-12-09"), post(5, 2, "2026-12-11", { status: "blocked" })],
     drafts: [{ id: 9, creatorId: 2, title: "x", due: "2026-12-10", status: "review" }],
   });
-  const p = R.plan(s).filter((x) => x.kind === "sat-need");
+  const all = R.plan(s).filter((x) => x.kind === "sat-need");
+  const p = all.filter((x) => x.to.email === VANSHIKA.email);
   assert.equal(p.length, 1);
-  assert.equal(p[0].to.email, VANSHIKA.email);
+  assert.equal(p[0].key, "sat-need:2026-12-07");
   assert.match(p[0].email.text, /Sara: 3 more \(2 of 5 written\)/);
   assert.match(p[0].email.text, /Mitra \(friend\): 2 more/);
   assert.doesNotMatch(p[0].email.text, /Ronak/, "3 of 3 written (a blocked post doesn't count, a draft does)");
   assert.equal(R.plan({ ...s, now: at("2026-12-03", "10:00") }).filter((x) => x.kind === "sat-need").length, 0, "not on Thursday");
-  assert.ok(R.plan(s).every((x) => !(x.to.email === PRANAV.email && x.kind === "sat-need")), "no Saturday gaps alert to the founder");
+  // 12 Dec 2026: the founder gets the same email, marked as a copy.
+  const copy = all.filter((x) => x.to.email === PRANAV.email);
+  assert.deepEqual(copy.map((x) => x.key), ["sat-need:2026-12-07:copy"]);
+  assert.equal(copy[0].email.subject, `Sent to Vanshika: ${p[0].email.subject}`);
+  assert.ok(copy[0].email.text.endsWith(p[0].email.text));
 });
 
-test("Sunday 6 pm: the deadline to Vanshika, and the group message to both of you", () => {
+test("Sunday 6 pm: the deadline to Vanshika (copied to the founder), and the group message to both of you", () => {
   const s = snap(at("2026-12-06", "18:00"), { fellows: [fellow(1, "Sara")], posts: [1, 2, 3, 4, 5].map((i) => post(i, 1, R.addDays("2026-12-07", i - 1))) });
   const p = R.plan(s);
   const deadline = p.filter((x) => x.kind === "sun-deadline");
-  assert.deepEqual(deadline.map((x) => x.to.email), [VANSHIKA.email]);
+  assert.deepEqual(deadline.map((x) => x.to.email), [VANSHIKA.email, PRANAV.email]);
+  assert.match(deadline[1].email.subject, /^Sent to Vanshika: /);
   assert.match(deadline[0].email.subject, /all written/);
   assert.deepEqual(p.filter((x) => x.kind === "sun-group").map((x) => x.to.email).sort(), [PRANAV.email, VANSHIKA.email].sort());
   assert.match(p.find((x) => x.kind === "sun-group").email.text, /schedule them on LinkedIn/);
@@ -595,4 +601,61 @@ test("Saturday and Sunday: fellows with no stories and nothing ever written are 
   const sun = R.plan(snap(at("2026-12-13", "18:00"), { fellows })).find((x) => x.kind === "sun-deadline");
   assert.doesNotMatch(sun.email.text, /- Aman/);
   assert.match(sun.email.text, /Not listed: Aman\./);
+});
+
+test("10:30 pm: the founder hears whether Vanshika wrote what she was asked for (12 Dec 2026)", () => {
+  const fellows = [
+    fellow(1, "Sara", { talkedAt: "2026-11-01T05:00:00Z" }),
+    fellow(2, "Ronak", { talkedAt: "2026-11-01T05:00:00Z", postsPerWeek: 2 }),
+    fellow(3, "Aman"),
+    fellow(4, "Tanish", { talkedAt: "2026-12-09T05:00:00Z", stories: 6 }),
+    fellow(5, "Eeshani", { talkedAt: "2026-12-09T05:00:00Z", stories: 4 }),
+  ];
+  const sat = at("2026-12-12", "10:00").toISOString();
+  const log = (key, kind, when, meta = null) => ({ key, kind, status: "sent", creatorId: null, scheduledFor: null, sentAt: when, createdAt: when, meta });
+  const later = at("2026-12-12", "15:00").toISOString(), before = at("2026-12-11", "15:00").toISOString();
+  const posts = [
+    post(1, 1, "2026-12-14", { createdAt: before }), // written before the ask
+    post(2, 1, "2026-12-15", { createdAt: later }), post(3, 1, "2026-12-16", { createdAt: later }),
+    post(4, 2, "2026-12-14", { createdAt: before }), post(5, 2, "2026-12-15", { createdAt: before }),
+    post(6, 4, "2026-12-14", { createdAt: later }),
+  ];
+  const s = snap(at("2026-12-12", "22:30"), {
+    fellows, posts,
+    log: [log("sat-need:2026-12-14", "sat-need", sat), log("sat-need:2026-12-14:copy", "sat-need", sat),
+      log("stories-ready:2026-12-12", "stories-ready", at("2026-12-12", "10:52").toISOString(), { creatorIds: [4, 5] })],
+  });
+  assert.equal(R.plan({ ...s, now: at("2026-12-12", "22:29") }).filter((x) => x.kind === "vanshika-check").length, 0, "not before 10:30 pm");
+  const p = R.plan(s).filter((x) => x.kind === "vanshika-check");
+  assert.equal(p.length, 1);
+  assert.equal(p[0].to.email, PRANAV.email);
+  assert.equal(p[0].key, "vanshika-check:2026-12-12");
+  const t = p[0].email.text;
+  assert.equal(p[0].email.subject, "Did Vanshika write the posts? 3 posts written, 11 still missing");
+  assert.match(t, /^Saturday's email \(Sat 12 Dec at 10:00 am\) asked Vanshika for posts for Mon 14 Dec to Sun 20 Dec\./);
+  assert.match(t, /Written since: 3 posts\n- Tanish: 1 \(now 1 of 5\)\n- Sara: 2 \(now 3 of 5\)/);
+  assert.match(t, /Still missing: 11 posts for 3 fellows\n- Eeshani: 5 more \(0 of 5 written\)\n- Tanish: 4 more \(1 of 5 written\)\n- Sara: 2 more \(3 of 5 written\)/);
+  assert.doesNotMatch(t, /- Ronak/, "Ronak's week was already written");
+  assert.match(t, /Not counted \(no stories, nothing to write from\): Aman\./);
+  assert.match(t, /This morning's stories email \(10:52 am\) named 2 fellows with stories in and nothing written for them\.\nWritten for since: Tanish \(1 post\)\.\nStill nothing written for: Eeshani\./);
+
+  // Sunday night: the deadline went at 6 pm; "written since" still counts from Saturday's email.
+  const sun = R.plan({ ...s, now: at("2026-12-13", "22:30"), log: [...s.log, log("sun-deadline:2026-12-14", "sun-deadline", at("2026-12-13", "18:00").toISOString())] })
+    .find((x) => x.kind === "vanshika-check");
+  assert.match(sun.email.text, /^Saturday's email \(Sat 12 Dec at 10:00 am\)/);
+  assert.match(sun.email.text, /Written since: 3 posts/);
+  assert.doesNotMatch(sun.email.text, /stories email/, "this morning's stories email is over a day old");
+
+  // Last night's 10 pm stories email counts; tonight's doesn't (it went half an hour ago).
+  const tue = R.plan(snap(at("2026-12-15", "22:30"), { fellows, posts, log: [
+    log("stories-day:2026-12-14", "stories-day", at("2026-12-14", "22:00").toISOString(), { storyIds: [1], waitingIds: [4, 5] }),
+    log("stories-day:2026-12-15", "stories-day", at("2026-12-15", "22:00").toISOString(), { storyIds: [2], waitingIds: [5] }),
+  ] })).find((x) => x.kind === "vanshika-check");
+  assert.match(tue.email.text, /^Last night's stories email \(10:00 pm\) named 2 fellows/);
+  assert.match(tue.email.subject, /2 still waiting for posts$/);
+
+  // Nothing asked: nothing sent.
+  const none = R.plan(snap(at("2026-12-16", "22:30"), { fellows, posts })).find((x) => x.kind === "vanshika-check");
+  assert.equal(none.email, undefined);
+  assert.equal(none.skip, "Vanshika wasn't asked for posts in the last day");
 });

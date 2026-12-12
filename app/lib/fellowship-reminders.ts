@@ -32,7 +32,7 @@ export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
   | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply" | "missed-twice"
-  | "numbers-nudge" | "numbers-twice" | "stories-ready" | "fellow-warning" | "stories-day";
+  | "numbers-nudge" | "numbers-twice" | "stories-ready" | "fellow-warning" | "stories-day" | "vanshika-check";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -74,9 +74,10 @@ export const AT = {
   whatsapp: 21 * 60, // 9 pm
   onboarding: 11 * 60, // 11 am, every day
   storiesDay: 22 * 60, // 10 pm, every day: the day's new stories, to Vanshika
+  vanshikaCheck: 22 * 60 + 30, // 10:30 pm: did Vanshika write what she was asked for today, to the founder
 } as const;
 /** How long after its time a job still runs, if the server was down at the time. */
-const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150, onboarding: 420, storiesDay: 110 } as const;
+const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150, onboarding: 420, storiesDay: 110, vanshikaCheck: 85 } as const;
 /** Minutes between any two fellow emails: a random gap in this range. */
 export const GAP = { min: 4, max: 6 } as const;
 /** Days without a new story before a fellow who used to talk counts as stopped. */
@@ -159,8 +160,10 @@ export interface PostRow {
   missedFrom?: string[];
   postedAt?: string | null;
   impressions?: number | null;
+  /** When the team wrote it. */
+  createdAt?: string | null;
 }
-export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string }
+export interface DraftRow { id: number; creatorId: number; title: string; due: string; status: string; createdAt?: string | null }
 /** An email that went: sent, or written down in Preview as if sent. */
 export const WENT = (status: string) => status === "sent" || status === "preview";
 const FELLOW_KINDS: Kind[] = ["fellow-day", "fellow-missed", "onboard-nudge", "refill-nudge", "numbers-nudge", "fellow-warning"];
@@ -249,6 +252,43 @@ export function newStories(s: Snapshot) {
   const nowIso = s.now.toISOString();
   return s.fellows.map((f) => ({ fellow: f, stories: (s.stories ?? []).filter((t) => t.creatorId === f.id && t.at > from && t.at <= nowIso).sort((a, b) => a.at.localeCompare(b.at)) }))
     .filter((x) => x.stories.length > 0).sort((a, b) => a.fellow.name.localeCompare(b.fellow.name));
+}
+
+/** Posts and drafts the team wrote for a fellow after `since`. */
+const writtenSince = (s: Snapshot, f: FellowRow, since: string) =>
+  s.posts.filter((p) => p.creatorId === f.id && (p.createdAt ?? "") > since).length + s.drafts.filter((d) => d.creatorId === f.id && (d.createdAt ?? "") > since).length;
+/**
+ * What Vanshika was asked to write and what she has written since, for the founder at 10:30 pm. Two asks count:
+ * - the Saturday list or Sunday deadline sent in the last day: that week's needs recounted now, and what she wrote
+ *   since the first of the two;
+ * - the fellows last night's stories email (or this morning's one-off stories email) named with nothing written.
+ * Null when she wasn't asked for anything.
+ */
+export function writingCheck(s: Snapshot) {
+  const nowIso = s.now.toISOString(), dayAgo = new Date(s.now.getTime() - 24 * 3600000).toISOString();
+  const yesterday = addDays(ist(s.now).date, -1);
+  const at = (l: LogRow) => l.sentAt ?? l.createdAt;
+  const toHer = (l: LogRow) => !l.key.endsWith(":copy") && WENT(l.status) && at(l) <= nowIso;
+  const byTime = (a: LogRow, b: LogRow) => at(a).localeCompare(at(b));
+  const isAsk = (l: LogRow) => (l.kind === "sat-need" || l.kind === "sun-deadline") && toHer(l);
+  const latest = s.log.filter((l) => isAsk(l) && at(l) >= dayAgo).sort(byTime).pop();
+  let week: null | { askedAt: string; kind: Kind; monday: string; rows: { fellow: FellowRow; wrote: number; missing: number; written: number; expected: number }[]; silent: FellowRow[] } = null;
+  if (latest) {
+    const monday = latest.key.split(":")[1];
+    const first = s.log.filter((l) => isAsk(l) && l.key.split(":")[1] === monday).sort(byTime)[0];
+    const needs = weekNeeds(s, monday);
+    const rows = needs.filter((n) => !noMaterial(s, n.fellow)).map((n) => ({ fellow: n.fellow, wrote: writtenSince(s, n.fellow, at(first)), missing: n.missing, written: n.written, expected: n.expected }))
+      .filter((r) => r.missing > 0 || r.wrote > 0);
+    week = { askedAt: at(first), kind: first.kind, monday, rows, silent: silentOf(s, needs) };
+  }
+  const ids = (l: LogRow, k: string) => (Array.isArray(l.meta?.[k]) ? (l.meta![k] as unknown[]).map(Number) : []);
+  const told = s.log.filter((l) => toHer(l) && ((l.kind === "stories-day" && l.key === `stories-day:${yesterday}` && ids(l, "waitingIds").length)
+    || (l.kind === "stories-ready" && at(l) >= dayAgo && ids(l, "creatorIds").length))).sort(byTime)[0];
+  const byId = new Map(s.fellows.map((f) => [f.id, f]));
+  const waiting = told ? ids(told, told.kind === "stories-day" ? "waitingIds" : "creatorIds").map((id) => byId.get(id)).filter((f): f is FellowRow => !!f)
+    .map((f) => ({ fellow: f, wrote: writtenSince(s, f, at(told)) })) : [];
+  if (!week && !waiting.length) return null;
+  return { week, storiesAt: told ? at(told) : null, storiesKind: told?.kind ?? null, waiting };
 }
 
 /** Each active fellow's posts written for the week starting `monday` (approved or waiting for review) against their plan. */
@@ -429,7 +469,7 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   // replaced the 10 am "stories in, nothing written" email.
   if (inWindow(minutes, AT.storiesDay, LATE.storiesDay)) {
     const fresh = newStories(s);
-    add({ key: `stories-day:${today}`, kind: "stories-day", audience: "team", to: VANSHIKA, meta: { storyIds: fresh.flatMap((x) => x.stories.map((t) => t.id)) },
+    add({ key: `stories-day:${today}`, kind: "stories-day", audience: "team", to: VANSHIKA, meta: { storyIds: fresh.flatMap((x) => x.stories.map((t) => t.id)), waitingIds: readyForPosts(s, today).map((x) => x.fellow.id) },
       ...(fresh.length ? { email: composeStoriesDay(fresh, readyForPosts(s, today).filter((x) => !fresh.some((y) => y.fellow.id === x.fellow.id)).map((x) => x.fellow), s, today) } : { skip: "No new stories since the last email" }) });
   }
 
@@ -438,10 +478,14 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
     // Fellows with no stories and nothing ever written aren't on it: there's nothing to write from (10 Dec 2026).
     const needs = weekNeeds(s, monday), short = needs.filter((n) => n.missing > 0 && !noMaterial(s, n.fellow));
     add({ key: `sat-need:${monday}`, kind: "sat-need", audience: "team", to: VANSHIKA, ...(short.length ? { email: composeSaturday(short, monday, silentOf(s, needs)) } : { skip: "Every fellow's posts for next week are written" }) });
+    // The founder gets the same email (12 Dec 2026), and at 10:30 pm what she wrote since (vanshika-check).
+    if (short.length) add({ key: `sat-need:${monday}:copy`, kind: "sat-need", audience: "team", to: PRANAV, email: copyOf(composeSaturday(short, monday, silentOf(s, needs))) });
   }
   if (dow === 0 && inWindow(minutes, AT.sunday, LATE.sunday)) {
     const needs = weekNeeds(s, monday);
-    add({ key: `sun-deadline:${monday}`, kind: "sun-deadline", audience: "team", to: VANSHIKA, email: composeDeadline(needs.filter((n) => !noMaterial(s, n.fellow)), monday, silentOf(s, needs)) });
+    const deadline = composeDeadline(needs.filter((n) => !noMaterial(s, n.fellow)), monday, silentOf(s, needs));
+    add({ key: `sun-deadline:${monday}`, kind: "sun-deadline", audience: "team", to: VANSHIKA, email: deadline });
+    add({ key: `sun-deadline:${monday}:copy`, kind: "sun-deadline", audience: "team", to: PRANAV, email: copyOf(deadline) });
     for (const who of [PRANAV, VANSHIKA]) add({ key: `sun-group:${monday}:${who.key}`, kind: "sun-group", audience: "team", to: who, email: composeGroupMessage(monday) });
   }
 
@@ -453,6 +497,14 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
     const twice = missedTwice(s);
     add({ key: `missed2:${today}`, kind: "missed-twice", audience: "team", to: PRANAV, meta: { misses: twice.flatMap((x) => x.misses.map((m) => m.key)), creatorIds: twice.map((x) => x.fellow.id) },
       ...(twice.length ? { email: composeMissedTwice(twice) } : { skip: `Nobody has missed ${MISSES_TO_TELL} posts` }) });
+  }
+
+  // 10:30 pm: what Vanshika was asked for in the last day (Saturday's list, Sunday's deadline, last night's "nothing
+  // written" fellows) against what she has written since, to the founder (12 Dec 2026: "in the night you need to send
+  // me a mail telling me if she wrote the posts or not"). Nothing asked, nothing sent.
+  if (inWindow(minutes, AT.vanshikaCheck, LATE.vanshikaCheck)) {
+    const c = writingCheck(s);
+    add({ key: `vanshika-check:${today}`, kind: "vanshika-check", audience: "team", to: PRANAV, ...(c ? { email: composeWritingCheck(c) } : { skip: "Vanshika wasn't asked for posts in the last day" }) });
   }
 
   // Monday 9 am: fellows who have missed their numbers 2 weeks (not yet told), to the founder.
@@ -751,6 +803,38 @@ const noMaterial = (s: Snapshot, f: FellowRow) => !f.talkedAt && !f.lastWrittenA
 const silentOf = (s: Snapshot, needs: ReturnType<typeof weekNeeds>) => needs.filter((n) => n.missing > 0 && noMaterial(s, n.fellow)).map((n) => n.fellow);
 const silentLine = (silent: FellowRow[]) => silent.length
   ? ["", `Not listed: ${silent.map(nameOf).join(", ")}. They haven't told their page any stories yet, so there's nothing to write from.`] : [];
+/** The founder's copy of an email to Vanshika. */
+const copyOf = (e: Email): Email => ({ subject: `Sent to Vanshika: ${e.subject}`, text: `A copy of the email Vanshika just got. At 10:30 pm tonight you'll get what she has written since.\n\n----------\n\n${e.text}` });
+export function composeWritingCheck(c: NonNullable<ReturnType<typeof writingCheck>>): Email {
+  const lines: string[] = [];
+  let wrote = 0, missing = 0;
+  if (c.week) {
+    const w = c.week;
+    wrote += w.rows.reduce((n, r) => n + r.wrote, 0);
+    missing = w.rows.reduce((n, r) => n + r.missing, 0);
+    const when = `${dayLabel(ist(new Date(w.askedAt)).date)} at ${timeLabel(w.askedAt)}`;
+    lines.push(`${w.kind === "sun-deadline" ? "Sunday's 6 pm deadline email" : "Saturday's email"} (${when}) asked Vanshika for posts for ${dayLabel(w.monday)} to ${dayLabel(addDays(w.monday, 6))}.`);
+    const did = w.rows.filter((r) => r.wrote > 0), owed = w.rows.filter((r) => r.missing > 0);
+    lines.push("", did.length ? `Written since: ${plural(did.reduce((n, r) => n + r.wrote, 0), "post")}` : "Written since: nothing.");
+    for (const r of did) lines.push(`- ${nameOf(r.fellow)}: ${r.wrote} (now ${r.written} of ${r.expected})`);
+    lines.push("", owed.length ? `Still missing: ${plural(missing, "post")} for ${plural(owed.length, "fellow")}` : "Still missing: nothing. Every fellow's week is written.");
+    for (const r of owed) lines.push(`- ${nameOf(r.fellow)}: ${r.missing} more (${r.written} of ${r.expected} written)`);
+    if (w.silent.length) lines.push("", `Not counted (no stories, nothing to write from): ${w.silent.map(nameOf).join(", ")}.`);
+  }
+  if (c.waiting.length) {
+    const done = c.waiting.filter((x) => x.wrote > 0), not = c.waiting.filter((x) => !x.wrote);
+    const inWeek = new Set(c.week?.rows.map((r) => r.fellow.id) ?? []);
+    wrote += done.filter((x) => !inWeek.has(x.fellow.id)).reduce((n, x) => n + x.wrote, 0);
+    if (lines.length) lines.push("");
+    lines.push(`${c.storiesKind === "stories-day" ? "Last night's" : "This morning's"} stories email (${timeLabel(c.storiesAt!)}) named ${plural(c.waiting.length, "fellow")} with stories in and nothing written for them.`);
+    if (done.length) lines.push(`Written for since: ${done.map((x) => `${nameOf(x.fellow)} (${plural(x.wrote, "post")})`).join(", ")}.`);
+    if (not.length) lines.push(`Still nothing written for: ${not.map((x) => nameOf(x.fellow)).join(", ")}.`);
+  }
+  lines.push("", CALENDAR_URL);
+  const verdict = c.week ? (missing ? `${plural(wrote, "post")} written, ${missing} still missing` : `all written (${plural(wrote, "post")} today)`)
+    : (c.waiting.some((x) => !x.wrote) ? `${c.waiting.filter((x) => !x.wrote).length} still waiting for posts` : "all written for");
+  return { subject: `Did Vanshika write the posts? ${verdict}`, text: lines.join("\n") };
+}
 const EXCERPT = 240;
 const excerpt = (t: string) => { const x = t.replace(/\s+/g, " ").trim(); return x.length > EXCERPT ? `${x.slice(0, EXCERPT - 1).trimEnd()}…` : x; };
 export function composeStoriesDay(fresh: ReturnType<typeof newStories>, waiting: FellowRow[], s: Snapshot, today: string): Email {
