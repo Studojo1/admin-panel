@@ -177,7 +177,11 @@ export async function loadSnapshot(now = new Date(), team?: R.Team | null, mode?
     key: String(r.key).slice(testing ? TEST_PREFIX.length : 0), kind: r.kind as R.Kind, status: String(r.status), creatorId: r.creator_id == null ? null : Number(r.creator_id),
     scheduledFor: iso(r.scheduled_for), sentAt: iso(r.sent_at), createdAt: iso(r.created_at)!, meta: (r.meta as Record<string, unknown>) ?? null,
   }));
-  return { now, team: who, postingDays: rules.postingDays, fellows, posts, drafts, log };
+  const stories: R.StoryRow[] = (await rows(sql`
+    SELECT s.id, s.creator_id, s.created_at, left(s.prompt, 300) AS prompt, left(s.text, 600) AS text FROM ugc_creator_stories s JOIN ugc_creators c ON c.id = s.creator_id
+    WHERE c.status = 'active' AND s.created_at > now() - interval '7 days'
+  `)).map((r) => ({ id: Number(r.id), creatorId: Number(r.creator_id), at: iso(r.created_at)!, prompt: str(r.prompt), text: String(r.text ?? "") }));
+  return { now, team: who, postingDays: rules.postingDays, fellows, posts, drafts, log, stories };
 }
 
 // ---------------------------------------------------------------- sending (Azure Communication Services, REST)

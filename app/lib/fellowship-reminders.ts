@@ -32,7 +32,7 @@ export type Kind =
   | "approval" | "approval-12h" | "safety-net" | "sat-need" | "sun-deadline" | "sun-group" | "daily-report" | "wa-list"
   | "reminder-request" | "reply-ack" | "fellow-day" | "fellow-missed"
   | "onboard-nudge" | "onboard-reply" | "onboard-alert" | "refill-nudge" | "fellow-reply" | "missed-twice"
-  | "numbers-nudge" | "numbers-twice" | "stories-ready" | "fellow-warning";
+  | "numbers-nudge" | "numbers-twice" | "stories-ready" | "fellow-warning" | "stories-day";
 
 export interface Person { key: string; name: string; email: string }
 /**
@@ -73,9 +73,10 @@ export const AT = {
   sunday: 18 * 60, // 6 pm
   whatsapp: 21 * 60, // 9 pm
   onboarding: 11 * 60, // 11 am, every day
+  storiesDay: 22 * 60, // 10 pm, every day: the day's new stories, to Vanshika
 } as const;
 /** How long after its time a job still runs, if the server was down at the time. */
-const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150, onboarding: 420 } as const;
+const LATE = { report: 180, fellowEmail: 480, safetyNet: 240, saturday: 240, sunday: 240, whatsapp: 150, onboarding: 420, storiesDay: 110 } as const;
 /** Minutes between any two fellow emails: a random gap in this range. */
 export const GAP = { min: 4, max: 6 } as const;
 /** Days without a new story before a fellow who used to talk counts as stopped. */
@@ -167,6 +168,8 @@ export interface LogRow {
   key: string; kind: Kind; status: string; creatorId: number | null;
   scheduledFor: string | null; sentAt: string | null; createdAt: string; meta: Record<string, unknown> | null;
 }
+/** A story a fellow told their page (the Talk tab). */
+export interface StoryRow { id: number; creatorId: number; at: string; prompt: string | null; text: string }
 export interface Snapshot {
   now: Date;
   team: Team;
@@ -176,6 +179,8 @@ export interface Snapshot {
   posts: PostRow[];
   drafts: DraftRow[];
   log: LogRow[];
+  /** Active fellows' stories from the last week. */
+  stories?: StoryRow[];
 }
 
 /** "RISHABH RAJ" and "rishabh raj" both give "Rishabh". */
@@ -209,12 +214,14 @@ const aheadOf = (s: Snapshot, f: FellowRow, from: string) =>
  * Fellows (not friends) with no post on `date`, and why, so the report accounts for every active fellow
  * (10 Dec 2026 audit: "5 of 14" left 16 fellows unmentioned).
  */
-export type IdleGroup = "ready" | "few" | "silent" | "paused" | "later";
+export type IdleGroup = "ready" | "few" | "silent" | "paused" | "later" | "friend";
 export function noPostOn(s: Snapshot, date: string): { fellow: FellowRow; group: IdleGroup; note: string }[] {
   const due = new Set(dueOn(s, date).map((x) => x.fellow.id));
-  return s.fellows.filter((f) => !f.friend && !due.has(f.id)).map((f) => {
+  return s.fellows.filter((f) => !due.has(f.id)).map((f) => {
     const next = s.posts.filter((p) => p.creatorId === f.id && p.due > date && !isUp(p) && counts(p)).map((p) => p.due).sort()[0];
     const stories = f.stories ?? (f.talkedAt ? STORIES_TO_WRITE : 0);
+    // A friend of the team gets no reminders and isn't counted, but is still named (12 Dec 2026: "I want to see this").
+    if (f.friend) return { fellow: f, group: "friend" as const, note: next ? `next post ${dayLabel(next)}` : stories ? `${plural(stories, "story", "stories")}, no posts written` : "no stories yet" };
     if (f.skip) return { fellow: f, group: "paused" as const, note: f.skipUntil ? `until ${dayLabel(f.skipUntil)}` : "left out on your request" };
     if (!f.talkedAt) return { fellow: f, group: "silent" as const, note: f.onboardingMailAt ? `onboarding email ${dayLabel(ist(new Date(f.onboardingMailAt)).date)}` : "no onboarding email yet" };
     if (next) return { fellow: f, group: "later" as const, note: `next ${dayLabel(next)}` };
@@ -233,6 +240,15 @@ export function readyForPosts(s: Snapshot, today: string) {
       .map((l) => l.sentAt ?? l.createdAt).sort().pop();
     return { fellow: f, isNew: !told || (!!f.lastWrittenAt && f.lastWrittenAt > told) };
   }).sort((a, b) => Number(b.isNew) - Number(a.isNew) || a.fellow.name.localeCompare(b.fellow.name));
+}
+
+/** Stories told since the last end-of-day email went (or in the last 24 hours), by fellow. */
+export function newStories(s: Snapshot) {
+  const last = s.log.filter((l) => l.kind === "stories-day" && WENT(l.status)).map((l) => l.sentAt ?? l.createdAt).sort().pop();
+  const from = last ?? new Date(s.now.getTime() - 24 * 3600000).toISOString();
+  const nowIso = s.now.toISOString();
+  return s.fellows.map((f) => ({ fellow: f, stories: (s.stories ?? []).filter((t) => t.creatorId === f.id && t.at > from && t.at <= nowIso).sort((a, b) => a.at.localeCompare(b.at)) }))
+    .filter((x) => x.stories.length > 0).sort((a, b) => a.fellow.name.localeCompare(b.fellow.name));
 }
 
 /** Each active fellow's posts written for the week starting `monday` (approved or waiting for review) against their plan. */
@@ -406,9 +422,15 @@ export function plan(s: Snapshot, rand: () => number = Math.random): Planned[] {
   if (inWindow(minutes, AT.safetyNet, LATE.safetyNet)) {
     const items = atRisk(s, today);
     add({ key: `safety:${today}`, kind: "safety-net", audience: "team", to: VANSHIKA, ...(items.length ? { email: composeSafetyNet(items) } : { skip: "Nothing due in the next 2 days is waiting for approval" }) });
-    const ready = readyForPosts(s, today);
-    add({ key: `stories-ready:${today}`, kind: "stories-ready", audience: "team", to: VANSHIKA, meta: { creatorIds: ready.map((x) => x.fellow.id) },
-      ...(ready.some((x) => x.isNew) ? { email: composeStoriesReady(ready) } : { skip: ready.length ? "Nobody new is waiting for posts" : "Nobody is waiting for posts" }) });
+  }
+
+  // 10 pm, every day: every story a fellow told their page since the last such email, to Vanshika, with who still has
+  // nothing written (12 Dec 2026: "She needs to know every time a story is updated. At the end of the day"). This
+  // replaced the 10 am "stories in, nothing written" email.
+  if (inWindow(minutes, AT.storiesDay, LATE.storiesDay)) {
+    const fresh = newStories(s);
+    add({ key: `stories-day:${today}`, kind: "stories-day", audience: "team", to: VANSHIKA, meta: { storyIds: fresh.flatMap((x) => x.stories.map((t) => t.id)) },
+      ...(fresh.length ? { email: composeStoriesDay(fresh, readyForPosts(s, today).filter((x) => !fresh.some((y) => y.fellow.id === x.fellow.id)).map((x) => x.fellow), s, today) } : { skip: "No new stories since the last email" }) });
   }
 
   const monday = nextMonday(today);
@@ -729,6 +751,21 @@ const noMaterial = (s: Snapshot, f: FellowRow) => !f.talkedAt && !f.lastWrittenA
 const silentOf = (s: Snapshot, needs: ReturnType<typeof weekNeeds>) => needs.filter((n) => n.missing > 0 && noMaterial(s, n.fellow)).map((n) => n.fellow);
 const silentLine = (silent: FellowRow[]) => silent.length
   ? ["", `Not listed: ${silent.map(nameOf).join(", ")}. They haven't told their page any stories yet, so there's nothing to write from.`] : [];
+const EXCERPT = 240;
+const excerpt = (t: string) => { const x = t.replace(/\s+/g, " ").trim(); return x.length > EXCERPT ? `${x.slice(0, EXCERPT - 1).trimEnd()}…` : x; };
+export function composeStoriesDay(fresh: ReturnType<typeof newStories>, waiting: FellowRow[], s: Snapshot, today: string): Email {
+  const n = fresh.reduce((k, x) => k + x.stories.length, 0);
+  const lines = [`${plural(fresh.length, "fellow")} told their page ${plural(n, "new story", "new stories")} today:`, ""];
+  for (const x of fresh) {
+    const ahead = aheadOf(s, x.fellow, today);
+    lines.push(`${nameOf(x.fellow)}: ${x.stories.length} new (${x.fellow.stories ?? x.stories.length} in all). ${ahead ? `${plural(ahead, "post")} written ahead.` : "Nothing written for them to post next."}`);
+    for (const t of x.stories) lines.push(`- ${t.prompt ? `${excerpt(t.prompt)}: ` : ""}${excerpt(t.text)}`);
+    lines.push("");
+  }
+  if (waiting.length) lines.push(`Still waiting for posts (stories in, nothing written): ${waiting.map(nameOf).join(", ")}.`, "");
+  lines.push("Write their posts on the calendar:", CALENDAR_URL);
+  return { subject: `New stories today: ${plural(fresh.length, "fellow")}`, text: lines.join("\n") };
+}
 export function composeStoriesReady(ready: ReturnType<typeof readyForPosts>): Email {
   const someOld = ready.some((x) => !x.isNew);
   return {
@@ -787,12 +824,13 @@ const IDLE_HEADS: [IdleGroup, string][] = [
   ["silent", "Haven't started talking to their page"],
   ["paused", "Paused or left out"],
   ["later", "Next post on a later day"],
+  ["friend", "Friend of the team, no reminders"],
 ];
 export function composeReport(items: ReturnType<typeof dueOn>, date: string, numbers: ReturnType<typeof numbersOverdue> = [], idle: ReturnType<typeof noPostOn> = []): Email {
   const up = items.filter((x) => x.posts.every(isUp));
   const down = items.filter((x) => !x.posts.every(isUp));
   const lines = [`${up.length} of ${plural(items.length, "fellow")} posted their ${dayLabel(date)} post.`];
-  if (idle.length) lines.push(`${plural(idle.length, "other fellow")} had no post that day (why, at the end).`);
+  if (idle.length) lines.push(`${plural(idle.length, "other fellow")} had no post that day (who and why, at the end).`);
   lines.push("");
   if (down.length) lines.push("Not posted:", ...down.map((x) => `- ${x.fellow.name}: "${x.posts.filter((p) => !isUp(p)).map((p) => p.title).join('", "')}"`), "");
   if (up.length) lines.push("Posted:", ...up.map((x) => `- ${x.fellow.name}${x.posts[0].postUrl ? `: ${x.posts[0].postUrl}` : ""}`), "");
