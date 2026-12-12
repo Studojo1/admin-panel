@@ -50,7 +50,7 @@ const ago = (t: string | null, now: string) => {
 };
 const KIND: Record<string, string> = {
   approval: "Approval request", "approval-12h": "12 hours, no action", "daily-report": "Daily report", "safety-net": "Safety net", "sat-need": "Saturday: posts needed",
-  "sun-deadline": "Sunday deadline", "sun-group": "Group message to paste", "wa-list": "9 pm WhatsApp list", "reminder-request": "Your reply", "reply-ack": "Reply confirmed",
+  "sun-deadline": "Sunday deadline (until 12 Dec)", "sun-group": "Group message to paste (Sunday, until 12 Dec)", "mon-deadline": "Monday deadline", "mon-group": "Group message to paste", "wa-list": "9 pm WhatsApp list", "reminder-request": "Your reply", "reply-ack": "Reply confirmed",
   "fellow-day": "Today's post", "fellow-missed": "Yesterday's post",
   "onboard-nudge": "Talk to your page", "refill-nudge": "New stories needed", "onboard-reply": "Their reply", "fellow-reply": "Their reply", "onboard-alert": "Their reply, passed to you", "missed-twice": "Missed 2 posts", "numbers-nudge": "Upload your numbers", "numbers-twice": "Numbers missed 2 weeks",
   "stories-ready": "Stories in, no posts written", "fellow-warning": "Warning from the team", "stories-day": "Today's new stories", "vanshika-check": "Did Vanshika write them?",
