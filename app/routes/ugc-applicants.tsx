@@ -131,6 +131,8 @@ interface Analytics {
 // through them (the founder, 21 Nov 2026): invited got the selection email, confirmed said yes, selected has a
 // fellow page, removed was taken off, backed out said no.
 const STATUSES = ["new", "shortlisted", "invited", "confirmed", "selected", "removed", "backed_out", "rejected"] as const;
+/** An applicant's fellow page, from /api/ugc-creators: its link and the fellow's status there (active, paused, removed). */
+type FellowLink = { id: number; link: string | null; status: string };
 
 // The applicants page's tour: what each part is for, for whoever on the team opens it first.
 const TOUR: TourStep[] = [
@@ -537,17 +539,18 @@ export default function UgcApplicants() {
   const analyticsRequest = useRef(0);
   // An applicant opened from elsewhere on the page, scrolled to once shown.
   const [scrollTo, setScrollTo] = useState<number | null>(null);
-  // Applicants already taken on as fellows: application id to their page link.
-  const [fellowByApp, setFellowByApp] = useState<Record<number, { id: number; link: string | null }>>({});
+  // Applicants taken on as fellows: application id to their page link and their status there (a removed fellow is
+  // shown as removed, and Make fellow brings them back).
+  const [fellowByApp, setFellowByApp] = useState<Record<number, FellowLink>>({});
   const [makingFellow, setMakingFellow] = useState<Set<number>>(new Set());
 
   useEffect(() => {
     if (isPending || !isAuthorized) return;
     getJson("/api/ugc-creators")
       .then((d) => {
-        const map: Record<number, { id: number; link: string | null }> = {};
-        for (const c of (d.creators || []) as { id: number; application_id: number | null; link: string | null }[]) {
-          if (c.application_id) map[c.application_id] = { id: c.id, link: c.link };
+        const map: Record<number, FellowLink> = {};
+        for (const c of (d.creators || []) as { id: number; application_id: number | null; link: string | null; status?: string }[]) {
+          if (c.application_id) map[c.application_id] = { id: c.id, link: c.link, status: c.status ?? "active" };
         }
         setFellowByApp(map);
       })
@@ -569,7 +572,8 @@ export default function UgcApplicants() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
-      setFellowByApp((m) => ({ ...m, [a.id]: { id: data.creator.id, link: data.creator.link ?? null } }));
+      // Make fellow makes the page, or brings back a removed fellow's: either way they're active now.
+      setFellowByApp((m) => ({ ...m, [a.id]: { id: data.creator.id, link: data.creator.link ?? null, status: "active" } }));
       setRows((rs) => rs.map((r) => (r.id === a.id ? { ...r, status: "selected" } : r)));
       toast.success(`${a.full_name} is now a fellow.`);
     } catch (e: any) {
@@ -1106,8 +1110,9 @@ export default function UgcApplicants() {
                               <option value={r.status}>{r.status}</option>
                             )}
                             {STATUSES.map((s) => (
-                              <option key={s} value={s}>
-                                {STATUS_LABELS[s]}
+                              // In the fellowship comes only from Make fellow, which makes their page (the server refuses it here).
+                              <option key={s} value={s} disabled={s === "selected" && r.status !== "selected"}>
+                                {STATUS_LABELS[s]}{s === "selected" && r.status !== "selected" ? " (use Make fellow)" : ""}
                               </option>
                             ))}
                           </select>
@@ -1748,7 +1753,7 @@ function ApplicantDetail({
   savingNotes: boolean;
   onNotesChange: (value: string) => void;
   onNotesSave: () => void;
-  fellow: { id: number; link: string | null } | null;
+  fellow: FellowLink | null;
   makingFellow: boolean;
   onMakeFellow: () => void;
 }) {
@@ -1910,7 +1915,7 @@ function ApplicantDetail({
       </div>
 
       <Panel title="Fellowship">
-        {fellow ? (
+        {fellow && fellow.status !== "removed" ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-gray-700 [overflow-wrap:anywhere]">
               {a.full_name} is a fellow. Their page:{" "}
@@ -1935,7 +1940,9 @@ function ApplicantDetail({
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-gray-600">
-              Taking them on gives them their own page and marks them selected. Their posts are then written and approved in the fellowship admin.
+              {fellow
+                ? "Removed from the fellowship. Make fellow brings them back on the same page and marks them selected."
+                : "Taking them on gives them their own page and marks them selected. Their posts are then written and approved in the fellowship admin."}
             </p>
             <button
               type="button"
