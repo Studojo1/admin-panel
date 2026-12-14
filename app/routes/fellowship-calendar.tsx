@@ -77,7 +77,7 @@ interface Rules {
 interface Story { id: number; creatorId: number; prompt: string | null; text: string; spoken: boolean; createdAt: string }
 interface Desk {
   today: string; thisWeek: string; rules: Rules; playbook: { text: string; version: string; updatedAt: string | null; by: string | null }; programmeStart: string;
-  totals: { impressions: number; studojoImpressions: number; measuredPosts: number; avgPerPost: number; avgPerStudojoPost: number; storiesCollected: number; draftsWaiting: number; draftsSentBack: number; versionsWaiting: number };
+  totals: { impressions: number; studojoImpressions: number; personalImpressions: number; measuredPosts: number; avgPerPost: number; avgPerStudojoPost: number; storiesCollected: number; draftsWaiting: number; draftsSentBack: number; versionsWaiting: number };
   weekly: { week: string; impressions: number; partial: boolean }[]; stories: Story[]; fellows: Fellow[];
 }
 
@@ -529,6 +529,7 @@ function Desk(P: DeskProps) {
               <div className={`stat${atRisk ? " warn" : ""}`}><dt>At risk</dt><dd>{atRisk}</dd></div>
               <div className="stat"><dt>Numbers awaiting</dt><dd>{numbersAwaiting}</dd></div>
               <div className="stat" title="Fellows still in the programme: removed fellows and friends of the team are left out."><dt>Studojo-post impressions</dt><dd>{kfmt(T.studojoImpressions)}</dd></div>
+              <div className="stat" title="The fellows' own posts, not counted toward the goal. Fellows still in the programme only."><dt>Personal-post impressions</dt><dd>{kfmt(T.personalImpressions)}</dd></div>
             </dl>
           </section>
 

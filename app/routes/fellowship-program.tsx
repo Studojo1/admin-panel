@@ -32,14 +32,14 @@ interface Row {
   id: number; name: string; college: string | null; field: string | null; cohort: string | null; programme: string | null; status: string; joined: string;
   connectionsAtJoin: number | null; connections: number | null; standing: Standing; posted: number; measured: number; avg: number;
   best: { title: string; impressions: number; url: string | null } | null; lastPosted: string | null; scheduled: number; drafts: number; stories: number; earlierPosts: number;
-  written: number; studojoImpressions: number; noLink: number; linkedinFile: LinkedInFile | null; link: string | null;
+  written: number; studojoImpressions: number; personalImpressions: number; noLink: number; linkedinFile: LinkedInFile | null; link: string | null;
   week: { id: number; due: string; kind: "personal" | "studojo"; title: string; state: DayState }[];
 }
-interface Week { week: string; partial: boolean; due: number; postedOfDue: number; posted: number; studojo: number; impressions: number; posting: number; joined: number }
+interface Week { week: string; partial: boolean; due: number; postedOfDue: number; posted: number; studojo: number; impressions: number; personalImpressions: number; posting: number; joined: number }
 interface Dash {
   today: string; thisWeek: string; programmeStart: string;
   rules: { goal: { impressions: number; creators: number; by: string }; plan: Point[]; postsPerWeek: number; studojoPerWeek: number | null };
-  now: { creators: number; posting: number; impressions: number; avgPerPost: number };
+  now: { creators: number; posting: number; impressions: number; avgPerPost: number; personalImpressions: number };
   checkpoints: (Point & { actual: { creators: number; posting: number; impressions: number } | null })[];
   postsWeek: { target: number; scheduled: number; posted: number; dueByToday: number; missed: number; postedToday: number; total: number };
   daily: { day: string; due: number; postedOfDue: number; posted: number }[];
@@ -97,7 +97,7 @@ const ICONS = {
 // The dashboard's tour: what each part is for, for whoever on the team opens it first.
 const TOUR: TourStep[] = [
   { title: "The Program dashboard", body: "How the fellowship is doing, what needs the team today, and every fellow's week. It's for reading: the work itself happens on the Editorial calendar." },
-  { sel: '[data-tour="pd-plan"]', title: "The numbers that matter", body: "Studojo post impressions against the 1M goal (only Studojo posts count), this week's posts, fellows who posted in the last 7 days, and fellows who sent this week's LinkedIn file." },
+  { sel: '[data-tour="pd-plan"]', title: "The numbers that matter", body: "Studojo post impressions against the 1M goal (only Studojo posts count), the fellows' own posts' impressions next to them (not counted toward the goal), this week's posts, fellows who posted in the last 7 days, and fellows who sent this week's LinkedIn file." },
   { sel: '[data-tour="pd-attention"]', title: "Needs the team", body: "Only what needs someone today: drafts to review, posts past due, posts with no link (so their numbers can't come in), missing LinkedIn files." },
   { sel: '[data-tour="pd-fellows"]', title: "Fellows", body: "One row per fellow. The dots are this week's posts, the same days the fellow sees on their page: green posted, red missed, blue today. Open page shows you exactly what they see." },
   { sel: '[data-tour="pd-weekly"]', title: "Week by week and the plan", body: "Each week, Wednesday to Tuesday, and the founder's checkpoints. Open them when you need them." },
@@ -170,6 +170,7 @@ function Dashboard({ D, at }: { D: Dash; at: string | null }) {
   const impPlan = planFor("impressions"), impGap = D.now.impressions - impPlan;
   const w = D.postsWeek;
   const perDay = daysLeft ? Math.ceil(Math.max(0, G.impressions - D.now.impressions) / daysLeft) : 0;
+  const personal = D.kinds.find((k) => k.kind === "personal") ?? { posted: 0, impressions: 0, avg: 0 };
 
   return (
     <main>
@@ -189,6 +190,8 @@ function Dashboard({ D, at }: { D: Dash; at: string | null }) {
         <section className="pd-stats" aria-label="The numbers that matter" data-tour="pd-plan">
           <Stat label="Studojo post impressions" value={kfmt(D.now.impressions)} of={`of ${kfmt(G.impressions)} by ${fmt(G.by)}`} fill={pct(D.now.impressions, G.impressions)} mark={pct(impPlan, G.impressions)} markLabel={`Plan for today: ${kfmt(impPlan)}`}
             foot={<><span className={`pill ${impGap >= 0 ? "pill-active" : "pill-risk"}`}>{impGap >= 0 ? "On plan" : `Behind plan by ${kfmt(-impGap)}`}</span>{perDay ? <span>Needs {kfmt(perDay)} a day from here</span> : null}<span title="Removed fellows and friends of the team are left out of every number here.">Fellows still in the programme</span></>} />
+          <Stat label="Personal post impressions" value={kfmt(D.now.personalImpressions)} of={`of ${kfmt(D.now.impressions + D.now.personalImpressions)} on all posts`} fill={pct(D.now.personalImpressions, D.now.impressions + D.now.personalImpressions)}
+            foot={<><span>{personal.avg ? `${kfmt(personal.avg)} a post on average` : "No numbers yet"}</span><span>The fellows' own posts. Not counted toward the goal</span></>} />
           <Stat label="Posted this week" value={num(w.posted)} of={`of ${num(w.scheduled)} due this week`} fill={pct(w.posted, w.scheduled)} mark={pct(w.dueByToday, w.scheduled)} markLabel={`Due by today: ${num(w.dueByToday)}`}
             foot={<>{w.missed ? <span className="pill pill-risk">{num(w.missed)} past due</span> : <span className="pill pill-active">Nothing past due</span>}<span>{num(w.postedToday)} today</span></>} />
           <Stat label="Fellows posting" value={num(D.now.posting)} of={`of ${num(active.length)} active fellows`} fill={pct(D.now.posting, active.length)}
@@ -277,6 +280,7 @@ function Attention({ D, active }: { D: Dash; active: Row[] }) {
 const SORTS: [string, string, (a: Row, b: Row) => number][] = [
   ["week", "This week", (a, b) => b.standing.thisWeek.posted - a.standing.thisWeek.posted || b.standing.thisWeek.due - a.standing.thisWeek.due],
   ["impressions", "Studojo impressions", (a, b) => b.studojoImpressions - a.studojoImpressions],
+  ["personal", "Personal impressions", (a, b) => b.personalImpressions - a.personalImpressions],
   ["all", "All impressions", (a, b) => b.standing.impressions - a.standing.impressions],
   ["active", "Last active", (a, b) => (b.standing.lastActivity ?? "").localeCompare(a.standing.lastActivity ?? "")],
   ["risk", "Needs attention first", (a, b) => Number(b.standing.atRisk) - Number(a.standing.atRisk) || b.standing.thisWeek.missed - a.standing.thisWeek.missed],
@@ -313,7 +317,7 @@ function Fellows({ D }: { D: Dash }) {
         <table className="pd-table pd-fellows">
           <thead>
             <tr>
-              <th>Fellow</th><th>This week</th><th className="num">Posts up</th><th className="num">Studojo impressions</th><th className="num">All impressions</th>
+              <th>Fellow</th><th>This week</th><th className="num">Posts up</th><th className="num">Studojo impressions</th><th className="num">Personal impressions</th><th className="num">All impressions</th>
               <th>Last posted</th><th>LinkedIn file</th><th>Last active</th><th><span className="sr">Their page</span></th>
             </tr>
           </thead>
@@ -337,6 +341,7 @@ function Fellows({ D }: { D: Dash }) {
                   </td>
                   <td className="num">{num(f.posted)}{f.noLink ? <small className="pd-short" title="Marked posted without a link: their numbers can't come in"> · {f.noLink} no link</small> : null}</td>
                   <td className="num"><b>{kfmt(f.studojoImpressions)}</b></td>
+                  <td className="num">{kfmt(f.personalImpressions)}</td>
                   <td className="num">{kfmt(s.impressions)}{f.measured < f.posted ? <small title="Posts with numbers, of posts up"> · {f.measured}/{f.posted}</small> : null}</td>
                   <td>{f.lastPosted ? fmt(f.lastPosted) : <small>Not yet</small>}</td>
                   <td>{file ? <span className={fresh ? "" : "pd-muted"} title={file.periodStart && file.periodEnd ? `${fmt(file.periodStart)} to ${fmt(file.periodEnd)}` : undefined}>{fmt(istDay(file.at))}{file.impressions != null ? <small> · {kfmt(file.impressions)}</small> : null}</span> : <small>Never</small>}</td>
@@ -344,7 +349,7 @@ function Fellows({ D }: { D: Dash }) {
                   <td>{f.link ? <a className="pd-open" href={f.link} target="_blank" rel="noreferrer" title="Their page, as they see it" aria-label={`Open ${f.name}'s page`}><Icon d={ICONS.open} /><span>Page</span></a> : null}</td>
                 </tr>
               );
-            }) : <tr><td colSpan={9}><div className="empty"><b>{live.length ? "No fellows match" : "No fellows yet"}</b>{live.length ? "Try a different search." : "Make someone a fellow from the Growth Fellowship page."}</div></td></tr>}
+            }) : <tr><td colSpan={10}><div className="empty"><b>{live.length ? "No fellows match" : "No fellows yet"}</b>{live.length ? "Try a different search." : "Make someone a fellow from the Growth Fellowship page."}</div></td></tr>}
           </tbody>
         </table>
       </div>
@@ -355,7 +360,8 @@ function Fellows({ D }: { D: Dash }) {
 
 // The detail most days don't need: week by week, the plan's checkpoints, applicants, every post stage.
 function More({ D, weekNo }: { D: Dash; weekNo: (w: string) => number }) {
-  const maxImp = Math.max(1, ...D.weekly.map((w) => w.impressions));
+  // One scale for both columns, so a Studojo bar and a personal bar can be compared at a glance.
+  const maxImp = Math.max(1, ...D.weekly.flatMap((w) => [w.impressions, w.personalImpressions]));
   const [personal, studojo] = D.kinds;
   const f = D.funnel, p = D.pipeline;
   const funnel: [string, number][] = [["Applied", f.applied], ["Fellows", f.fellows], ["Posted once", f.postedOnce], ["Posted this week", f.postingThisWeek]];
@@ -371,7 +377,7 @@ function More({ D, weekNo }: { D: Dash; weekNo: (w: string) => number }) {
         <div className="pd-scroll" tabIndex={0} aria-label="Weeks, scrolls sideways">
           <table className="pd-table">
             <thead>
-              <tr><th>Week</th><th className="pd-barcol">Posted of due</th><th className="num">Fellows posting</th><th className="num">Posts up</th><th className="num">Studojo posts</th><th className="pd-barcol">Studojo impressions</th><th className="num">Joined</th></tr>
+              <tr><th>Week</th><th className="pd-barcol">Posted of due</th><th className="num">Fellows posting</th><th className="num">Posts up</th><th className="num">Studojo posts</th><th className="pd-barcol">Studojo impressions</th><th className="pd-barcol">Personal impressions</th><th className="num">Joined</th></tr>
             </thead>
             <tbody>
               {[...D.weekly].reverse().map((w) => (
@@ -382,6 +388,7 @@ function More({ D, weekNo }: { D: Dash; weekNo: (w: string) => number }) {
                   <td className="num">{num(w.posted)}</td>
                   <td className="num">{num(w.studojo)}</td>
                   <td className="pd-barcol"><div className="pd-cellbar"><span className="tnum">{kfmt(w.impressions)}</span><div><i style={{ width: `${pct(w.impressions, maxImp)}%`, opacity: w.partial ? 0.5 : 1 }} /></div></div></td>
+                  <td className="pd-barcol"><div className="pd-cellbar"><span className="tnum">{kfmt(w.personalImpressions)}</span><div><i style={{ width: `${pct(w.personalImpressions, maxImp)}%`, opacity: w.partial ? 0.5 : 1 }} /></div></div></td>
                   <td className="num">{num(w.joined)}</td>
                 </tr>
               ))}

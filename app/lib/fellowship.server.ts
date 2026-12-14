@@ -941,6 +941,8 @@ export async function calendarView() {
   const inProgramme = new Set(live.map((f) => f.id));
   const prog = posts.filter((p) => inProgramme.has(p.creatorId));
   const studojoImpressions = prog.filter((p) => isPosted(p) && p.kind === "studojo").reduce((s, p) => s + imp(p), 0);
+  // The fellows' own posts, shown next to the Studojo number but never counted toward the goal (the founder, 14 Dec 2026).
+  const personalImpressions = prog.filter((p) => isPosted(p) && p.kind === "personal").reduce((s, p) => s + imp(p), 0);
 
   // Impressions credited to the week each post went up, for the last six weeks (India time).
   const thisWeek = weekOf(today);
@@ -956,7 +958,7 @@ export async function calendarView() {
   return {
     today, thisWeek, rules, playbook: pb, programmeStart: weekOf(firstDue ?? firstJoin),
     totals: {
-      impressions: prog.filter(isPosted).reduce((s, p) => s + imp(p), 0), studojoImpressions,
+      impressions: prog.filter(isPosted).reduce((s, p) => s + imp(p), 0), studojoImpressions, personalImpressions,
       measuredPosts: prog.filter(measured).length,
       avgPerPost: (() => { const m = prog.filter(measured); return m.length ? Math.round(m.reduce((s, p) => s + imp(p), 0) / m.length) : 0; })(),
       // The goal is impressions on Studojo posts (the founder, 15 Nov 2026: 1M by 30 Nov; the rest don't count).
@@ -1029,7 +1031,8 @@ export async function programmeDashboard() {
     return {
       week: w, partial: w === thisWeek, due: due.length, postedOfDue: due.filter(isPosted).length,
       posted: up.length, studojo: up.filter((p) => p.kind === "studojo").length,
-      impressions: up.filter((p) => p.kind === "studojo").reduce((s, p) => s + imp(p), 0), posting: new Set(up.map((p) => p.creatorId)).size,
+      impressions: up.filter((p) => p.kind === "studojo").reduce((s, p) => s + imp(p), 0),
+      personalImpressions: up.filter((p) => p.kind === "personal").reduce((s, p) => s + imp(p), 0), posting: new Set(up.map((p) => p.creatorId)).size,
       joined: live.filter((f) => f.joined && weekOf(f.joined) === w).length,
     };
   });
@@ -1054,7 +1057,7 @@ export async function programmeDashboard() {
 
   return {
     today, thisWeek, programmeStart: cal.programmeStart, rules: { goal: rules.goal, plan: rules.plan, postsPerWeek: rules.postsPerWeek, studojoPerWeek: studojoPerWeek(rules) },
-    now: { creators: live.length, posting: postingBy(today), impressions: cal.totals.studojoImpressions, avgPerPost: cal.totals.avgPerStudojoPost },
+    now: { creators: live.length, posting: postingBy(today), impressions: cal.totals.studojoImpressions, avgPerPost: cal.totals.avgPerStudojoPost, personalImpressions: cal.totals.personalImpressions },
     checkpoints,
     postsWeek: {
       target: live.filter((f) => f.status === "active").reduce((n, f) => n + rulesFor(f, rules).postsPerWeek, 0),
@@ -1112,6 +1115,7 @@ export async function programmeDashboard() {
         drafts: f.drafts.length, stories: f.stories, earlierPosts: f.earlierPosts,
         written: f.posts.filter((p) => p.status !== "blocked").length,
         studojoImpressions: up.filter((p) => p.kind === "studojo").reduce((n, p) => n + imp(p), 0),
+        personalImpressions: up.filter((p) => p.kind === "personal").reduce((n, p) => n + imp(p), 0),
         noLink: up.filter((p) => !p.url).length,
         linkedinFile: f.linkedinFile, link: f.link,
         // This week's posts, by day, as the fellow's page shows them. One the queue moved up after a miss is past due

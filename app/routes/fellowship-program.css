@@ -13,7 +13,7 @@
 .fx .pd-short { color: var(--warn); }
 
 /* the four numbers */
-.fx .pd-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.fx .pd-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
 .fx .pd-stat { padding: 20px 22px; display: grid; gap: 10px; align-content: start; }
 .fx .pd-label { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink-3); }
 .fx .pd-value { margin: 0; display: flex; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; }
