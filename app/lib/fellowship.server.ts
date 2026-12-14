@@ -3,6 +3,7 @@ import { deletePhoto, isAnalyticsRef, isPhotoRef, newPhotoRef, PHOTOS_PER_POST, 
 import { sendDirectGmail } from "~/lib/gmail-direct.server";
 import { sql } from "drizzle-orm";
 import { numbersFromFiles, type FileWeek } from "./fellowship-files";
+import { weekFileOwed } from "./fellowship-reminders";
 import { startRollover } from "./fellowship-rollover.server";
 import {
   POST_MAX,
@@ -800,10 +801,13 @@ export async function markNudged(fellowId: number) {
   await db.execute(sql`UPDATE ugc_creators SET nudged_at = NOW() WHERE id = ${fellowId}`);
 }
 
-// The founder, 9 Nov 2026: a nudge, or a request for stories or a post's numbers, goes to the fellow by email
+// The founder, 9 Nov 2026: a nudge, or a request for stories or numbers, goes to the fellow by email
 // in one click instead of a WhatsApp message the team copies. The team reads and can edit it first. It goes
 // from the admin's Gmail (gmail-direct.server.ts) as "Team Studojo", and replies come to info@studojo.com,
 // where the team already writes to fellows from. Every send is kept in ugc_creator_emails.
+// Since 14 Dec 2026 a numbers request asks for last week's LinkedIn file, not one post's numbers (the founder: a
+// post measured a day or two after it went up misses the views that come later), so it has no post. A post id is
+// still accepted, and checked, from an older page.
 export type EmailKind = "nudge" | "stories" | "numbers";
 const EMAIL_KINDS: EmailKind[] = ["nudge", "stories", "numbers"];
 const EMAIL_REPLY_TO = "info@studojo.com";
@@ -820,7 +824,7 @@ export async function emailFellow(fellowId: number, b: { kind?: unknown; subject
   const text = str(b.text, EMAIL_TEXT_MAX);
   if (!subject) throw new Refused("Add a subject.");
   if (text.length < 20) throw new Refused("Write the message first.");
-  const postId = kind === "numbers" ? Number(b.postId) : null;
+  const postId = kind === "numbers" && b.postId != null && b.postId !== "" ? Number(b.postId) : null;
   if (postId !== null && !(Number.isInteger(postId) && postId > 0)) throw new Refused("Which post is this about?");
 
   const { logId, to, first } = await forFellow(fellowId, async (tx) => {
@@ -851,13 +855,13 @@ export async function emailFellow(fellowId: number, b: { kind?: unknown; subject
   return { emailed: to };
 }
 
-/** When each fellow was last emailed from the desk, by kind (and by post, for numbers). */
+/** When each fellow was last emailed from the desk, by kind (numbers: for last week's file, or for one post before 14 Dec 2026). */
 async function lastEmails() {
   const rows = (await db.execute(sql`
     SELECT creator_id, post_id, kind, MAX(created_at) AS at FROM ugc_creator_emails WHERE status = 'sent' GROUP BY creator_id, post_id, kind
   `)).rows as { creator_id: number; post_id: number | null; kind: string; at: unknown }[];
   const m = new Map<string, string>();
-  for (const r of rows) { const at = iso(r.at); if (at) m.set(r.kind === "numbers" ? `post:${r.post_id}` : `${r.kind}:${r.creator_id}`, at); }
+  for (const r of rows) { const at = iso(r.at); if (at) m.set(r.kind === "numbers" && r.post_id != null ? `post:${r.post_id}` : `${r.kind}:${r.creator_id}`, at); }
   return m;
 }
 /**
@@ -984,7 +988,15 @@ export async function calendarView() {
           return { ...st, atRisk: f.friend ? false : st.atRisk, lastActivity: [st.lastActivity, other].filter((t): t is string => !!t).sort().pop() ?? null };
         })(),
         linkedinFile: files.get(f.id) ?? null,
-        emailed: { nudge: emailed.get(`nudge:${f.id}`) ?? null, stories: emailed.get(`stories:${f.id}`) ?? null },
+        // Last week's LinkedIn file, when it's owed: the same rule as the weekday numbers email (weekFileOwed).
+        // Active fellows in the programme only; a paused fellow or a friend isn't asked.
+        numbersDue: (() => {
+          if (f.friend || f.status !== "active") return null;
+          const postedDays = ps.filter((p) => isPosted(p) && p.postedAt).map((p) => istDate(p.postedAt!));
+          const saturday = weekFileOwed(today, postedDays, (fileWeeks.get(f.id) ?? []).filter((w) => w.uploadedAt).map((w) => istDate(w.uploadedAt)));
+          return saturday ? { saturday, posted: postedDays.filter((d) => d >= addDays(saturday, -6) && d <= saturday).length } : null;
+        })(),
+        emailed: { nudge: emailed.get(`nudge:${f.id}`) ?? null, stories: emailed.get(`stories:${f.id}`) ?? null, numbers: emailed.get(`numbers:${f.id}`) ?? null },
         posts: ps.map((p) => ({ ...p, verdict: verdictOf(p, ps, all), numbersEmailedAt: emailed.get(`post:${p.id}`) ?? null })),
         retired: retiredBy.get(f.id) ?? [],
         drafts: draftsBy.get(f.id) ?? [],
