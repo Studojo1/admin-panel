@@ -3,7 +3,7 @@
  *
  * GET /api/stu                 every product user's first time at each step, calls,
  *                              activity a day, visitors and the journey log's steps
- *                              (at most a minute old; ?fresh=1 reads now)
+ *                              (at most 10 minutes old, rebuilt when read and old; ?fresh=1 reads now)
  * GET /api/stu?view=user&id=X  one person's raw journey log and source row
  */
 import type { Route } from "./+types/api.stu";

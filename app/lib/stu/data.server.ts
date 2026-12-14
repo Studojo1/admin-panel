@@ -12,6 +12,7 @@ import { sql } from "drizzle-orm";
 import db from "~/lib/db.server";
 import { CHANNELS, channelOf } from "~/lib/utm-dictionary";
 import { swrCache } from "~/lib/swr-cache";
+import { STU_FRESH_MS, STU_MAX_STALE_MS, STU_WORK_MEM } from "./cache-policy";
 import { type FxRates, inrPaiseSql } from "~/lib/fx";
 import { inrRates } from "~/lib/fx.server";
 import {
@@ -580,6 +581,8 @@ async function readOnly<T>(fn: (q: Q) => Promise<T>): Promise<T> {
   return db.transaction(
     async (tx) => {
       await tx.execute(sql`SET LOCAL statement_timeout = '20s'`);
+      // DB-SOURCE (15 Dec 2026): sorts and distinct counts over the journey log stay in memory (cache-policy.ts).
+      await tx.execute(sql.raw(`SET LOCAL work_mem = '${STU_WORK_MEM}'`));
       const q: Q = async (text) => (await tx.execute(sql.raw(text))).rows as any[];
       return fn(q);
     },
@@ -590,12 +593,13 @@ async function readOnly<T>(fn: (q: Q) => Promise<T>): Promise<T> {
 /**
  * The Stu dataset from the reset on (model.ts sinceReset). ADMIN-FIX (5 Nov 2026): the copy turns over on the clock
  * minute, so the two pods' copies are from the same minute and two refreshes agree. ADMIN-AUDIT-STU (14 Nov 2026):
- * stale-while-revalidate (app/lib/swr-cache.ts): a copy from an earlier minute is served at once while one rebuild runs
- * in the background, for up to 5 minutes; only the first read, or a copy older than that, waits for the database.
+ * stale-while-revalidate (app/lib/swr-cache.ts): a copy from an earlier bucket is served at once while one rebuild runs
+ * in the background, for up to STU_MAX_STALE_MS (DB-SOURCE, 15 Dec 2026: the bucket is 10 minutes, not 1); only the first read, or a copy older than that, waits for the database.
  * fresh (the pages' Refresh): read now.
  */
 const cache = swrCache<StuData>({
-  freshMs: 60_000, bucketMs: 60_000, maxStaleMs: 5 * 60_000, max: 1,
+  // DB-SOURCE (15 Dec 2026): 10 minutes, not 1 (cache-policy.ts): a rebuild starts only when a page is read and the copy is old.
+  freshMs: STU_FRESH_MS, bucketMs: STU_FRESH_MS, maxStaleMs: STU_MAX_STALE_MS, max: 1,
   onError: (_k, err) => console.error("[stuData] background rebuild failed, serving the last copy", err),
 });
 
