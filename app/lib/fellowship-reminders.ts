@@ -944,12 +944,24 @@ const postedIn = (s: Snapshot, f: FellowRow, from: string, to: string) =>
  * that week and no file came in since its Saturday. Never for friends, fellows left out, or anyone without an email.
  */
 export function numbersDue(s: Snapshot, f: FellowRow): { saturday: string } | null {
-  const { date: today, dow } = ist(s.now);
-  if (dow === 0 || dow === 6 || f.friend || f.skip || !f.email) return null;
+  if (f.friend || f.skip || !f.email) return null;
+  const posted = s.posts.filter((p) => p.creatorId === f.id && isUp(p) && p.postedAt).map((p) => ist(new Date(p.postedAt!)).date);
+  const saturday = weekFileOwed(ist(s.now).date, posted, f.uploads ?? []);
+  return saturday ? { saturday } : null;
+}
+/**
+ * The rule behind numbersDue, on plain India-time dates, so the admin desk's "Numbers due" list asks the same
+ * fellows the emails do: Monday to Friday, the Saturday ending last week (Sunday to Saturday) when they posted in
+ * it and no LinkedIn file has come in since; otherwise null. One file a week covers every post in it (the founder,
+ * 14 Dec 2026: ask for the week's analytics, never one post's numbers).
+ */
+export function weekFileOwed(today: string, postedDays: string[], uploadDays: string[]): string | null {
+  const dow = dowOf(today);
+  if (dow === 0 || dow === 6) return null;
   const saturday = lastSaturday(today);
-  if (!postedIn(s, f, addDays(saturday, -6), saturday)) return null;
-  if ((f.uploads ?? []).some((d) => d >= saturday)) return null;
-  return { saturday };
+  if (!postedDays.some((d) => d >= addDays(saturday, -6) && d <= saturday)) return null;
+  if (uploadDays.some((d) => d >= saturday)) return null;
+  return saturday;
 }
 export const NUMBERS_SUBJECT = "Upload last week's LinkedIn numbers";
 /** The reminder for a day with no post email, with anything else due for them today folded in. Null once they've uploaded. */

@@ -1049,3 +1049,15 @@ test("audit 18: wording: missed days in order and plural, '1 fellow hasn't', gre
   const wa = R.plan(snap(at("2026-12-09", "21:00"), { fellows: [fellow(62, "Ravi Kumar")], posts: [post(122, 62, "2026-12-09")] })).find((x) => x.kind === "wa-list");
   assert.equal(wa.email.subject, "9 pm WhatsApp: 1 fellow hasn't posted today");
 });
+
+test("last week's file: the desk's list and the weekday email use one rule (weekFileOwed)", () => {
+  // Mon 14 Dec 2026: last week is Sun 6 to Sat 12 Dec.
+  assert.equal(R.weekFileOwed("2026-12-14", ["2026-12-08"], []), "2026-12-12", "posted last week, no file: owed");
+  assert.equal(R.weekFileOwed("2026-12-14", ["2026-12-08"], ["2026-12-12"]), null, "a file from Saturday on covers it");
+  assert.equal(R.weekFileOwed("2026-12-14", ["2026-12-08"], ["2026-12-11"]), "2026-12-12", "a file uploaded the Friday before doesn't cover the week");
+  assert.equal(R.weekFileOwed("2026-12-14", ["2026-12-13"], []), null, "posted only this week: nothing owed yet");
+  assert.equal(R.weekFileOwed("2026-12-14", ["2026-12-05"], []), null, "posted only the week before last: not this ask");
+  assert.equal(R.weekFileOwed("2026-12-13", ["2026-12-08"], []), null, "not on a Sunday: the deadline is that day");
+  assert.equal(R.weekFileOwed("2026-12-19", ["2026-12-15"], []), null, "not on a Saturday");
+  assert.equal(R.weekFileOwed("2026-12-18", ["2026-12-08", "2026-12-15"], []), "2026-12-12", "Friday still asks for the week ending last Saturday");
+});

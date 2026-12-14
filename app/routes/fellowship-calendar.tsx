@@ -67,8 +67,13 @@ interface Fellow {
   plan: { postsPerWeek: number; studojoPerWeek: number } | null;
   /** A friend of the team, not a fellow: personal posts only, no reminders, not in the programme's numbers. */
   friend: boolean;
-  /** When the team last emailed them a nudge or a request for stories, from the desk. */
-  emailed: { nudge: string | null; stories: string | null };
+  /** When the team last emailed them a nudge, a request for stories, or for last week's LinkedIn file, from the desk. */
+  emailed: { nudge: string | null; stories: string | null; numbers: string | null };
+  /**
+   * Last week's LinkedIn file when it's owed (Monday to Friday, they posted that week, no file since its Saturday),
+   * by the same rule as the weekday numbers email: the Saturday ending that week and how many posts went up in it.
+   */
+  numbersDue: { saturday: string; posted: number } | null;
 }
 interface Rules {
   goal: { impressions: number; creators: number; by: string }; plan: { by: string; creators: number; impressions: number }[];
@@ -100,6 +105,11 @@ const TOUR: TourStep[] = [
 ];
 const day = (s: string) => { const [y, m, d] = s.slice(0, 10).split("-").map(Number); return new Date(Date.UTC(y, m - 1, d)); };
 const fmt = (s: string) => { const x = day(s); return `${x.getUTCDate()} ${MON[x.getUTCMonth()]}`; };
+/** The week (Sunday to Saturday) a LinkedIn file covers, from its Saturday: "6 to 12 Dec", or "Sun 6 Dec to Sat 12 Dec" in full. */
+const fileWeek = (saturday: string, full = false) => {
+  const sun = new Date(day(saturday).getTime() - 6 * 86400000).toISOString().slice(0, 10);
+  return full ? `Sun ${fmt(sun)} to Sat ${fmt(saturday)}` : sun.slice(0, 7) === saturday.slice(0, 7) ? `${day(sun).getUTCDate()} to ${fmt(saturday)}` : `${fmt(sun)} to ${fmt(saturday)}`;
+};
 const dow = (s: string) => DOW[day(s).getUTCDay()];
 const addDays = (s: string, n: number) => { const x = day(s); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
 const diff = (a: string, b: string) => Math.round((day(b).getTime() - day(a).getTime()) / 86400000);
@@ -271,7 +281,7 @@ type DrawerState =
   | { mode: "add-fellow" }
   | { mode: "queue" };
 type AttKind = "review" | "blocked" | "nudge" | "numbers" | "stories" | "ask";
-type NudgeState = { id: number; post?: Post; ask?: boolean } | null;
+type NudgeState = { id: number; numbers?: string; ask?: boolean } | null;
 
 export default function FellowshipCalendar() {
   const { isAuthorized, isPending } = useAdminGuard();
@@ -430,8 +440,9 @@ function Desk(P: DeskProps) {
   };
   const nudgeList = prog.filter((f) => f.status !== "paused" && nudgeReason(f).length)
     .sort((a, b) => nudgeReason(b).length - nudgeReason(a).length || a.name.localeCompare(b.name));
-  const numbersList = prog.flatMap((f) => f.posts.filter((p) => p.status === "posted" && p.impressions == null && p.postedAt && Date.parse(p.postedAt) < Date.now() - 7 * 86400000).map((p) => ({ f, p })))
-    .sort((a, b) => String(a.p.postedAt).localeCompare(String(b.p.postedAt)));
+  // One row per fellow who owes last week's LinkedIn file: it fills in every post of the week, so the desk never asks
+  // for one post's numbers (the founder, 14 Dec 2026).
+  const numbersList = prog.filter((f) => f.numbersDue).sort((a, b) => a.name.localeCompare(b.name));
   const storyList = D.stories.filter((s) => byId(s.creatorId));
   // Approved posts the team took back: the fellow sees a warning until someone fixes and releases them.
   const blockedList = live.flatMap((f) => f.posts.filter((p) => p.status === "blocked").map((p) => ({ f, p }))).sort((a, b) => a.p.due.localeCompare(b.p.due));
@@ -546,7 +557,7 @@ function Desk(P: DeskProps) {
               kind={P.att} all={P.attAll} setAll={P.setAttAll} today={today}
               reviewList={reviewList} nudgeList={nudgeList} nudgeReason={nudgeReason} nudgedToday={nudgedToday} numbersList={numbersList} storyList={storyList}
               byId={byId} openFellow={(id) => setDrawer({ mode: "fellow", id })} openReview={(id) => setDrawer({ mode: "review", id })}
-              nudge={(id, post, ask) => P.setNudge({ id, post, ask })} sentBack={T.draftsSentBack} askList={askList} blockedList={blockedList} openPost={(fid, pid) => setDrawer({ mode: "post", id: fid, postId: pid })}
+              nudge={(id, numbers, ask) => P.setNudge({ id, numbers, ask })} sentBack={T.draftsSentBack} askList={askList} blockedList={blockedList} openPost={(fid, pid) => setDrawer({ mode: "post", id: fid, postId: pid })}
             />
           </section>
         </div>
@@ -618,7 +629,7 @@ function Desk(P: DeskProps) {
           </aside>
         </div>
       ) : null}
-      {P.nudge && byId(P.nudge.id) && !byId(P.nudge.id)!.friend ? <NudgeDialog f={byId(P.nudge.id)!} post={P.nudge.post} ask={P.nudge.ask} close={() => P.setNudge(null)} act={act} toast={toast} today={today} /> : null}
+      {P.nudge && byId(P.nudge.id) && !byId(P.nudge.id)!.friend ? <NudgeDialog f={byId(P.nudge.id)!} numbers={P.nudge.numbers} ask={P.nudge.ask} close={() => P.setNudge(null)} act={act} toast={toast} today={today} /> : null}
     </main>
   );
 }
@@ -757,8 +768,8 @@ function PostPhotos({ p, first, act, upload }: {
 function Attention(p: {
   kind: AttKind; all: boolean; setAll: (v: boolean) => void; today: string;
   reviewList: Fellow[]; nudgeList: Fellow[]; nudgeReason: (f: Fellow) => string[]; nudgedToday: (f: Fellow) => boolean;
-  numbersList: { f: Fellow; p: Post }[]; storyList: Story[]; byId: (id: number) => Fellow | null;
-  openFellow: (id: number) => void; openReview: (id: number) => void; nudge: (id: number, post?: Post, ask?: boolean) => void; sentBack: number; askList: Fellow[];
+  numbersList: Fellow[]; storyList: Story[]; byId: (id: number) => Fellow | null;
+  openFellow: (id: number) => void; openReview: (id: number) => void; nudge: (id: number, numbers?: string, ask?: boolean) => void; sentBack: number; askList: Fellow[];
   blockedList: { f: Fellow; p: Post }[]; openPost: (fellowId: number, postId: number) => void;
 }) {
   const LIM = 4;
@@ -783,9 +794,9 @@ function Attention(p: {
     ));
   } else if (p.kind === "numbers") {
     total = p.numbersList.length;
-    why = "Posts up for more than a week that still need impressions, reactions and comments.";
-    rows = (p.all ? p.numbersList : p.numbersList.slice(0, LIM)).map(({ f, p: post }) => (
-      <li key={post.id}>{who(f, `"${post.title}" · posted ${fmt(istDay(post.postedAt!))}`)}{post.numbersEmailedAt && istDay(post.numbersEmailedAt) === p.today ? <span className="done-mark"><Icon id="check" sm />Emailed</span> : <button className="btn btn-outline btn-sm" type="button" onClick={() => p.nudge(f.id, post)}><Icon id={f.email ? "mail" : "chat"} />Ask</button>}</li>
+    why = "Fellows who posted last week and haven't uploaded that week's LinkedIn analytics file. One file fills in the numbers for all their posts that week. They also get an email about it every weekday until it's in.";
+    rows = (p.all ? p.numbersList : p.numbersList.slice(0, LIM)).map((f) => (
+      <li key={f.id}>{who(f, `${plural(f.numbersDue!.posted, "post")} last week (${fileWeek(f.numbersDue!.saturday)}) · no file yet`)}{f.emailed.numbers && istDay(f.emailed.numbers) === p.today ? <span className="done-mark"><Icon id="check" sm />Emailed</span> : <button className="btn btn-outline btn-sm" type="button" onClick={() => p.nudge(f.id, f.numbersDue!.saturday)}><Icon id={f.email ? "mail" : "chat"} />Ask</button>}</li>
     ));
   } else if (p.kind === "blocked") {
     total = p.blockedList.length;
@@ -1495,31 +1506,31 @@ function AddFellow({ D, creatorApi, setDrawer, toast }: { D: Desk; creatorApi: (
     </div></>);
 }
 
-// ---------------------------------------------------------------- WhatsApp nudge (posts this week, or numbers for one post)
-// A nudge, or a request for stories or a post's numbers. With an email address saved it goes by email in one
+// ---------------------------------------------------------------- WhatsApp nudge (posts this week, stories, or last week's file)
+// A nudge, or a request for stories or for last week's LinkedIn file. With an email address saved it goes by email in one
 // click (the founder, 9 Nov 2026), from Team Studojo with replies to info@studojo.com. WhatsApp Web stays as the
 // other way, and the only way for a fellow with no email saved.
-function NudgeDialog({ f, post, ask, close, act, toast, today }: { f: Fellow; post?: Post; ask?: boolean; close: () => void; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null>; toast: (m: string) => void; today: string }) {
+function NudgeDialog({ f, numbers, ask, close, act, toast, today }: { f: Fellow; numbers?: string; ask?: boolean; close: () => void; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null>; toast: (m: string) => void; today: string }) {
   const left = f.standing.thisWeek.due - f.standing.thisWeek.posted;
   const link = f.link ?? "";
-  const kind = ask ? "stories" : post ? "numbers" : "nudge";
+  const kind = ask ? "stories" : numbers ? "numbers" : "nudge";
   const behind = left > 0 ? `${left === 1 ? "1 post is" : `${left} posts are`} waiting for you this week` : "we missed your posts last week";
-  const [subject, setSubject] = useState(ask ? "Tell us more about you" : post ? `The numbers for your post "${post.title}"` : "Your fellowship posts this week");
+  const [subject, setSubject] = useState(ask ? "Tell us more about you" : numbers ? "Upload last week's LinkedIn numbers" : "Your fellowship posts this week");
   const [text, setText] = useState(ask
     ? `Hi ${f.first},\n\nTo write posts that really sound like you, we'd love to hear more about your life: an experience that shaped you, a setback, something you're proud of, or why you chose your course. There are a few questions waiting for you on your dashboard. Tap Speak and talk, or type, as much or as little as you like:\n${link}\n\nTeam Studojo`
-    : post
-    ? `Hi ${f.first},\n\nCould you add the numbers for your post "${post.title}"${post.postedAt ? ` from ${fmt(istDay(post.postedAt))}` : ""}? Impressions, reactions and comments, on your dashboard:\n${link}\n\nTeam Studojo`
+    : numbers
+    ? `Hi ${f.first},\n\nCould you upload your LinkedIn analytics file for last week (${fileWeek(numbers, true)})? It's one file for the whole week, and it fills in the numbers for all your posts, so there's nothing to type in for each post.\n\nOpen the Numbers tab on your page. It shows you how to get the file from LinkedIn:\n${link ? `${link}/numbers` : "your fellowship page"}\n\nIf you're stuck, just reply to this email.\n\nTeam Studojo`
     : `Hi ${f.first},\n\nA quick nudge: ${behind}. Your posts are ready on your dashboard: add a photo, post on LinkedIn, then tap I posted it.\n${link}\n\nIf anything on your dashboard isn't working, just reply to this email.\n\nTeam Studojo`);
   const [sending, setSending] = useState(false);
   const email = f.email?.trim() || null;
   const digits = waDigits(f.whatsapp);
-  const last = kind === "numbers" ? post?.numbersEmailedAt : kind === "stories" ? f.emailed.stories : f.emailed.nudge;
+  const last = kind === "numbers" ? f.emailed.numbers : kind === "stories" ? f.emailed.stories : f.emailed.nudge;
   const sentToday = !!last && istDay(last) === today;
   const ready = subject.trim().length > 0 && text.trim().length >= 20;
   const send = async () => {
     if (sending || !ready) return;
     setSending(true);
-    const r = await act({ intent: "email", id: f.id, kind, postId: post?.id, subject, text }, `Email sent to ${f.first}.`);
+    const r = await act({ intent: "email", id: f.id, kind, subject, text }, `Email sent to ${f.first}.`);
     setSending(false);
     if (r) close();
   };
@@ -1529,7 +1540,7 @@ function NudgeDialog({ f, post, ask, close, act, toast, today }: { f: Fellow; po
       <div className="scrim" onClick={close} />
       <div className="modal" role="dialog" aria-modal="true" aria-labelledby="ng-title">
         <button className="icon-btn x" type="button" aria-label="Close" onClick={close}><Icon id="x" /></button>
-        <h2 id="ng-title">{ask ? `Ask ${f.first} for stories` : post ? `Ask ${f.first} for numbers` : `Nudge ${f.first}`}</h2>
+        <h2 id="ng-title">{ask ? `Ask ${f.first} for stories` : numbers ? `Ask ${f.first} for last week's file` : `Nudge ${f.first}`}</h2>
         <p className="to"><span className={`avatar sm ${avClass(f.name)}`} aria-hidden="true">{initials(f.name)}</span><span>To <b>{f.name}</b> · {email ?? f.whatsapp ?? "no email or WhatsApp saved"}</span></p>
         {email ? (
           <div className="mail">
@@ -1542,12 +1553,12 @@ function NudgeDialog({ f, post, ask, close, act, toast, today }: { f: Fellow; po
         )}
         <p className="hint">{email
           ? `${sentToday ? `You already emailed ${f.first} about this today. ` : ""}Edit it if you like. It goes from Team Studojo, and replies come to info@studojo.com.`
-          : `No email address saved, so this one goes on WhatsApp. You can edit the message.${post || ask ? "" : ` Then mark ${f.first} as nudged so the team knows.`}`}</p>
+          : `No email address saved, so this one goes on WhatsApp. You can edit the message.${numbers || ask ? "" : ` Then mark ${f.first} as nudged so the team knows.`}`}</p>
         <div className="actions">
           {email ? <button className="btn btn-primary" type="button" disabled={sending || !ready} onClick={send}><Icon id="mail" />{sending ? "Sending…" : "Send email"}</button> : null}
           {digits ? <a className={`btn ${email ? "btn-line" : "btn-primary"}`} href={waWeb(digits, waText)} target={WA_TAB} rel="noopener noreferrer"><Icon id="chat" />{email ? "WhatsApp instead" : "Open in WhatsApp Web"}</a> : null}
           {!email ? <button className={`btn ${digits ? "btn-line" : "btn-primary"}`} type="button" onClick={async () => toast((await copyText(waText)) ? "Message copied. Paste it into WhatsApp." : "Select the message and copy it.")}><Icon id="copy" />Copy message</button> : null}
-          {!email && !post && !ask ? <button className="btn btn-outline" type="button" onClick={async () => { const r = await act({ intent: "nudged", id: f.id }, `${f.first} marked as nudged today.`); if (r) close(); }}><Icon id="check" />Mark as nudged</button> : null}
+          {!email && !numbers && !ask ? <button className="btn btn-outline" type="button" onClick={async () => { const r = await act({ intent: "nudged", id: f.id }, `${f.first} marked as nudged today.`); if (r) close(); }}><Icon id="check" />Mark as nudged</button> : null}
         </div>
       </div>
     </div>
