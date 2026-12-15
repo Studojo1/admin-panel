@@ -36,6 +36,7 @@ const NAV_LINKS: readonly { to: string; label: string; archive?: true; stu?: tru
   { to: "/sensei", label: "Sensei" },
   { to: "/utm-builder", label: "UTM Links" },
   { to: "/b2b-gtm", label: "B2B GTM" },
+  { to: "/b2b-hiring", label: "B2B Hiring List" },
   { to: "/gtm", label: "GTM Dashboards" },
   { to: "/settings", label: "Settings" },
   { to: "/old", label: "Dashboard", archive: true },
