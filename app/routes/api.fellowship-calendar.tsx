@@ -2,6 +2,7 @@ import type { Route } from "./+types/api.fellowship-calendar";
 import { requireAdmin } from "~/lib/auth-helper.server";
 import {
   approveAll,
+  approveAllEveryone,
   approveDraft,
   approveVersion,
   blockPost,
@@ -25,7 +26,7 @@ import {
 // The editorial calendar's data (/fellowship-program/calendar). GET is the whole desk,
 // or one fellow's stories and earlier posts with ?fellow=<id>. POST is the
 // review flow: approve, save, send back or remove Claude's drafts, approve all
-// of a fellow's drafts, block an approved post (and release it), record a post the fellow
+// of a fellow's drafts (or every waiting draft of everyone's, one fellow at a time), block an approved post (and release it), record a post the fellow
 // reported directly, approve a fellow's own version of a post or keep the original,
 // change what photo fits a post or remove one of its photos,
 // the notes and lessons Claude reads, and an email to a fellow (a nudge,
@@ -63,6 +64,7 @@ export async function action({ request }: Route.ActionArgs) {
       case "approve": if (!id) break; await approveDraft(id, body, by); break;
       case "remove": if (!id) break; await removeDraft(id); break;
       case "approve-all": if (!id) break; extra = await approveAll(id, by, body.seen); break;
+      case "approve-all-everyone": extra = { everyone: await approveAllEveryone(by, body.seen) }; break;
       case "block": if (!id) break; await blockPost(id, body.reason, by); break;
       case "release": if (!id) break; await releasePost(id, by); break;
       case "record": if (!id) break; await recordPost(id, body); break;
@@ -76,7 +78,7 @@ export async function action({ request }: Route.ActionArgs) {
       case "playbook": await setPlaybook(body.text, by, { version: body.version }); break;
       default: return Response.json({ error: "Unknown intent" }, { status: 400 });
     }
-    if (!id && body.intent !== "playbook") return Response.json({ error: "Invalid id" }, { status: 400 });
+    if (!id && body.intent !== "playbook" && body.intent !== "approve-all-everyone") return Response.json({ error: "Invalid id" }, { status: 400 });
   } catch (e) {
     if (isRefused(e)) return Response.json({ error: e.message }, { status: e.status });
     throw e;
