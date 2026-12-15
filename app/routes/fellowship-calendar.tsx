@@ -5,6 +5,7 @@ import { AdminTour, type TourStep } from "~/components/admin-tour";
 import { FellowshipProgramSwitch } from "~/components/fellowship-program-switch";
 import { useAdminGuard } from "~/lib/auth-guard";
 import { getToken } from "~/lib/api";
+import { approvableByPerson } from "~/lib/fellowship-desk";
 import { welcomeWhatsapp } from "~/lib/ugc-creators";
 import type { Route } from "./+types/fellowship-calendar";
 import "./fellowship-calendar.css";
@@ -553,6 +554,7 @@ function Desk(P: DeskProps) {
                 ))}
               </div>
             </div>
+            {P.att === "review" ? <ApproveEveryone D={D} act={act} toast={toast} /> : null}
             <Attention
               kind={P.att} all={P.attAll} setAll={P.setAttAll} today={today}
               reviewList={reviewList} nudgeList={nudgeList} nudgeReason={nudgeReason} nudgedToday={nudgedToday} numbersList={numbersList} storyList={storyList}
@@ -762,6 +764,55 @@ function PostPhotos({ p, first, act, upload }: {
           <Icon id="plus" />{busy ? "Working…" : full ? "4 photos is the most" : `Add a photo for ${first}`}</label> : null}
       </>}
     </section>
+  );
+}
+
+// ---------------------------------------------------------------- To review: approve every waiting draft of everyone's
+type EveryoneResult = { approved: number; people: { id: number; name: string; approved: number; skipped: { id: number; title: string; why: string }[]; error: string | null }[] };
+function ApproveEveryone({ D, act, toast }: { D: Desk; act: (b: Record<string, unknown>, done?: string) => Promise<Desk | null>; toast: (m: string) => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<EveryoneResult | null>(null);
+  // What each person's own Approve all would take (waiting for review, not past its day), for everyone on the desk.
+  const people = approvableByPerson(D.fellows, D.today);
+  const total = people.reduce((s, x) => s + x.drafts.length, 0);
+  const label = `Approve all ${plural(total, "draft")} (${plural(people.length, "person", "people")})`;
+  const run = async () => {
+    setConfirm(false); setBusy(true); setResult(null);
+    // Only the drafts listed here, as they are now: the server runs each person's Approve all with them, so it skips
+    // any that came in or changed since, and any that fail the checks one Approve makes, and says which.
+    const d = (await act({ intent: "approve-all-everyone", seen: people.flatMap((x) => x.drafts.map((y) => ({ id: y.id, version: y.updatedAt }))) })) as (Desk & { everyone?: EveryoneResult }) | null;
+    setBusy(false);
+    if (!d?.everyone) return;
+    const r = d.everyone;
+    setResult(r);
+    const left = r.people.reduce((s, x) => s + x.skipped.length, 0), failed = r.people.filter((x) => x.error).length;
+    toast(`Approved ${plural(r.approved, "draft")}.${left ? ` Left ${left} in review.` : ""}${failed ? ` ${plural(failed, "person", "people")} failed.` : ""}`);
+  };
+  const problems = result ? result.people.filter((x) => x.error || x.skipped.length) : [];
+  return (
+    <div className="att-everyone">
+      {confirm && total ? (
+        <div className="confirm" role="alert">
+          <p><b>Approve all {plural(total, "draft")} for {plural(people.length, "person", "people")}?</b> They go to each person's page now, on their due days. Drafts sent back to Claude and drafts past their day stay where they are.</p>
+          <ul className="thread" aria-label="Drafts per person">{people.map(({ f, drafts }) => <li key={f.id}><b>{f.name}</b>{f.friend ? " (friend)" : ""}{f.status === "paused" ? " (paused)" : ""}: {plural(drafts.length, "draft")}</li>)}</ul>
+          <div className="actions">
+            <button className="btn btn-primary" type="button" disabled={busy} onClick={run}><Icon id="check" />Approve all {plural(total, "draft")}</button>
+            <button className="btn btn-quiet" type="button" onClick={() => setConfirm(false)}>Cancel</button></div>
+        </div>
+      ) : (
+        <div><button className="btn btn-outline" type="button" disabled={busy || !total} onClick={() => { setResult(null); setConfirm(true); }}><Icon id="check" />{busy ? "Approving…" : total ? label : "Nothing to approve"}</button></div>
+      )}
+      {result ? (
+        <div className="confirm" role="status">
+          <div className={`note ${problems.length ? "note-warn" : "note-ok"}`}><span><b>Approved {plural(result.approved, "draft")}</b> for {plural(result.people.filter((x) => x.approved).length, "person", "people")}.{problems.length ? " Some were left in review:" : ""}</span>
+            <button className="btn btn-quiet btn-sm" type="button" onClick={() => setResult(null)}>Dismiss</button></div>
+          {problems.length ? <ul className="thread" aria-label="Not approved">{problems.map((x) => <li key={x.id}><b>{x.name}:</b> {x.error
+            ? `nothing approved (${x.error})`
+            : `${x.approved ? `${plural(x.approved, "draft")} approved; ` : ""}left in review: ${x.skipped.map((s) => `"${s.title}" (${s.why})`).join("; ")}`}</li>)}</ul> : null}
+        </div>
+      ) : null}
+    </div>
   );
 }
 

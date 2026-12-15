@@ -9,10 +9,12 @@ import {
   POST_MAX,
   addDays,
   appendNote,
+  approvableByPerson,
   checkPosts,
   dayNameOf,
   emailHtml,
   isDay,
+  isApprovable,
   isLivePost,
   istDate,
   jsonOf,
@@ -549,7 +551,7 @@ export async function approveAll(fellowId: number, by: string, seen?: unknown) {
     : null;
   return forFellow(fellowId, async (tx) => {
     const today = istDate();
-    const waiting = (await draftsOf(fellowId, tx)).filter((d) => d.status === "review" && d.due >= today);
+    const waiting = (await draftsOf(fellowId, tx)).filter((d) => isApprovable(d, today));
     const f = await fellow(fellowId, tx);
     const ctx = (await checkContext(fellowId, tx))!;
     const skipped: { id: number; title: string; why: string }[] = [];
@@ -569,6 +571,36 @@ export async function approveAll(fellowId: number, by: string, seen?: unknown) {
     }
     return { approved, skipped, name: f?.first ?? "" };
   });
+}
+
+export type ApproveEveryoneResult = {
+  approved: number;
+  people: { id: number; name: string; approved: number; skipped: { id: number; title: string; why: string }[]; error: string | null }[];
+};
+
+/**
+ * "Approve all (everyone)": approveAll for each person on the desk (fellows and friends, not removed ones) with drafts
+ * waiting for review, one at a time, each in its own transaction, so every check one Approve makes still runs and one
+ * person's failure leaves the others' approvals in place. `seen` is every draft the reviewer had open
+ * ({ id, version: updatedAt }) and is required here: a draft not among them, or changed since, stays in review.
+ */
+export async function approveAllEveryone(by: string, seen: unknown): Promise<ApproveEveryoneResult> {
+  if (!Array.isArray(seen)) throw new Refused("Reload the page, then try again: it didn't say which drafts you saw.");
+  await ensureCreatorTables();
+  const [fs, drafts] = await Promise.all([fellows(), draftsOf(null)]);
+  const people = approvableByPerson(fs.map((f) => ({ id: f.id, name: f.name, status: f.status, drafts: drafts.filter((d) => d.creatorId === f.id) })), istDate());
+  const out: ApproveEveryoneResult = { approved: 0, people: [] };
+  for (const { f } of people) {
+    try {
+      const r = await approveAll(f.id, by, seen);
+      out.approved += r.approved;
+      out.people.push({ id: f.id, name: f.name, approved: r.approved, skipped: r.skipped, error: null });
+    } catch (e) {
+      if (!isRefused(e)) console.error(`[fellowship] approve all (everyone): fellow ${f.id} failed`, e);
+      out.people.push({ id: f.id, name: f.name, approved: 0, skipped: [], error: isRefused(e) ? e.message : "Something went wrong. Nothing of theirs was approved; try their own Approve all." });
+    }
+  }
+  return out;
 }
 
 export async function removeDraft(draftId: number) {

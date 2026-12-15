@@ -440,6 +440,28 @@ export function appendNote(current: string, note: string, max: number): string |
 }
 
 // ---------------------------------------------------------------------------
+// Approve all
+// ---------------------------------------------------------------------------
+
+/** A draft "Approve all" takes: waiting for review (not sent back) and not yet past its day. */
+export const isApprovable = (d: { status: string; due: string }, today: string) => d.status === "review" && d.due >= today;
+
+/**
+ * "Approve all (everyone)": each person (fellow or friend) still on the desk with drafts Approve all would take, and
+ * those drafts, earliest due first. Removed fellows are left out, as the desk leaves them out.
+ */
+export function approvableByPerson<F extends { id: number; name: string; status: string; drafts: { id: number; status: string; due: string }[] }>(
+  people: F[],
+  today: string,
+): { f: F; drafts: F["drafts"][number][] }[] {
+  return people
+    .filter((f) => f.status !== "removed")
+    .map((f) => ({ f, drafts: f.drafts.filter((d) => isApprovable(d, today)).sort((a, b) => a.due.localeCompare(b.due) || a.id - b.id) }))
+    .filter((x) => x.drafts.length > 0)
+    .sort((a, b) => a.drafts[0].due.localeCompare(b.drafts[0].due) || a.f.name.localeCompare(b.f.name) || a.f.id - b.f.id);
+}
+
+// ---------------------------------------------------------------------------
 // Email
 // ---------------------------------------------------------------------------
 

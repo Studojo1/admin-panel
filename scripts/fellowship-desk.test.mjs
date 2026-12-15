@@ -8,9 +8,11 @@ import { readFileSync } from "node:fs";
 import {
   POST_MAX,
   appendNote,
+  approvableByPerson,
   checkPosts,
   creatorStats,
   emailHtml,
+  isApprovable,
   isMissMove,
   missDays,
   missedOn,
@@ -170,6 +172,37 @@ test("5. Approve all runs the checks one Approve makes, skips what fails and say
   assert.match(all, /return \{ approved, skipped, name/);
   assert.match(CAL_ROUTE, /approveAll\(id, by, body\.seen\)/);
   assert.match(CALENDAR, /seen: ready\.map\(\(x\) => \(\{ id: x\.id, version: x\.updatedAt \}\)\)/);
+});
+
+test("5. Approve all (everyone) takes what each person's Approve all would, and nothing else", () => {
+  const d = (id, due, status = "review") => ({ id, due, status, updatedAt: `v${id}` });
+  const people = [
+    { id: 1, name: "Asha Kumar", status: "active", drafts: [d(11, "2026-12-15"), d(12, "2026-12-14"), d(13, "2026-12-10"), d(14, "2026-12-16", "changes")] },
+    { id: 2, name: "Ben Ray", status: "paused", drafts: [d(21, TODAY)] },
+    { id: 3, name: "Cara Lee", status: "removed", drafts: [d(31, "2026-12-14")] },
+    { id: 4, name: "Dev Shah", status: "active", friend: true, drafts: [d(41, "2026-12-14")] },
+    { id: 5, name: "Eli Moss", status: "active", drafts: [d(51, "2026-12-09"), d(52, "2026-12-15", "changes")] },
+    { id: 6, name: "Fay Ng", status: "active", drafts: [] },
+  ];
+  const got = approvableByPerson(people, TODAY);
+  assert.deepEqual(got.map((x) => [x.f.id, x.drafts.map((y) => y.id)]), [[2, [21]], [1, [12, 11]], [4, [41]]], "earliest due first; sent back, past-due and removed left out");
+  assert.equal(isApprovable(d(1, TODAY), TODAY), true, "due today still goes");
+  assert.equal(isApprovable(d(1, "2026-12-10"), TODAY), false);
+  assert.equal(isApprovable(d(1, "2026-12-20", "changes"), TODAY), false);
+  assert.deepEqual(approvableByPerson([], TODAY), []);
+});
+
+test("5. Approve all (everyone) runs each person's Approve all on the server, one at a time, and needs what the page showed", () => {
+  const every = fn(SERVER, "approveAllEveryone");
+  assert.match(every, /if \(!Array\.isArray\(seen\)\) throw new Refused/, "no seen list, nothing approved");
+  assert.match(every, /approvableByPerson\(/);
+  assert.match(every, /const r = await approveAll\(f\.id, by, seen\);/, "the same function, so the same checks");
+  assert.match(every, /catch \(e\) \{[\s\S]*out\.people\.push\(\{ id: f\.id, name: f\.name, approved: 0, skipped: \[\], error:/, "one person failing doesn't stop the rest");
+  assert.match(fn(SERVER, "approveAll"), /filter\(\(d\) => isApprovable\(d, today\)\)/, "and the same drafts");
+  assert.match(CAL_ROUTE, /case "approve-all-everyone": extra = \{ everyone: await approveAllEveryone\(by, body\.seen\) \}; break;/);
+  assert.match(CAL_ROUTE, /const admin = await requireAdmin\(request\);\s*if \(!admin\) return unauthorized\(\);/, "behind the same admin check");
+  assert.match(CALENDAR, /intent: "approve-all-everyone", seen: people\.flatMap\(\(x\) => x\.drafts\.map\(\(y\) => \(\{ id: y\.id, version: y\.updatedAt \}\)\)\)/);
+  assert.match(CALENDAR, /disabled=\{busy \|\| !total\}/, "off while it runs and when there's nothing to approve");
 });
 
 // ---------------------------------------------------------------- 6. posting days and length
