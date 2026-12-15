@@ -58,6 +58,9 @@ export default [
   // Vendors and credits (LeadsForge, Apollo): balances, spend, run-out dates.
   route("vendors", "routes/vendors.tsx"),
   route("api/vendors", "routes/api.vendors.tsx"),
+  // B2B hiring list (15 Dec 2026): companies on studojo.com/b2b/hiring (and studojo.pro), one table for both sites.
+  route("b2b-hiring", "routes/b2b-hiring.tsx"),
+  route("api/b2b-hiring", "routes/api.b2b-hiring.tsx"),
   route("login", "routes/login.tsx"),
   route("users", "routes/users.tsx"),
   route("ops-alerts", "routes/ops-alerts.tsx"),

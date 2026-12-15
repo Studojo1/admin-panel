@@ -104,6 +104,9 @@ jobs:
           # A teammate's Claude reads /customers (/api/customers-agent, /mcp/customers) with this key.
           # Optional: until app-secrets has it, those routes refuse everyone.
           secret_ref_optional CUSTOMERS_AGENT_KEY customers-agent-key
+          # B2B hiring list (15 Dec 2026): /b2b-hiring reads the ONE production table studojo.com and studojo.pro
+          # write, through a production login limited to that table, so admin.studojo.pro shows the same list.
+          secret_ref_optional B2B_HIRING_DATABASE_URL b2b-hiring-database-url
           secret_audit
 
       - name: Deploy to Kubernetes
