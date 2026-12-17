@@ -17,7 +17,7 @@ import { type FxRates, inrPaiseSql } from "~/lib/fx";
 import { inrRates } from "~/lib/fx.server";
 import {
   ACTIVITY_EVENTS, ANON_STEPS, EXTRA_EVENTS, JOURNEY_NAME_TO_STEP, STEPS, USER_STEPS,
-  type Act, type JourneyStepRow, type StuData, type Touch, type WireCall, type WireFail, type WireUser, type WireVisitor,
+  type Act, type JourneyStepRow, type PayFx, type StuData, type Touch, type WireCall, type WireFail, type WireUser, type WireVisitor,
   countFrom, markSharedBrowsers, sinceReset,
 } from "./model";
 
@@ -554,6 +554,24 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       if (i >= 0 && r.day) act.push([kind, i, String(r.day), Number(r.n) || 0, Number(r.amt) || 0]);
     }
   }
+  // REV-DRILL (17 Dec 2026, the owner: "when I click revenue ... add the amount value near it"): the real payments
+  // that were not in rupees, as paid, so a person's amount can read "$28.99 (≈ ₹2,696)". The same rows and rates as the
+  // "pay" sums above, one row a payment (one on 17 Dec 2026); never added up here, so no amount loses its currency.
+  const payFx: PayFx[] = [];
+  {
+    const parts: string[] = [];
+    const notInr = (c: string) => `upper(coalesce(${c}, 'INR')) <> 'INR'`;
+    if (has("career_credit_orders") && hasCol("career_credit_orders", "currency"))
+      parts.push(`SELECT user_id, ${day("coalesce(paid_at, created_at)")} AS day, upper(currency) AS cur, (amount_paise - ${refunded})::float8 AS minor, ${orderInr(`amount_paise - ${refunded}`)}::float8 AS inr FROM ${T("career_credit_orders")} WHERE status IN ('paid', 'refunded') AND NOT test AND ${money} AND ${notInr("currency")} LIMIT 20000`);
+    if (autopayOn && hasCol("career_subscriptions", "currency"))
+      parts.push(`SELECT g.user_id, ${day("g.created_at")} AS day, upper(s.currency) AS cur, (s.amount_paise)::float8 AS minor, ${subInr("s.amount_paise")}::float8 AS inr FROM ${charges(false)} AND ${notInr("s.currency")} LIMIT 20000`);
+    for (const text of parts) {
+      for (const r of await q(text)) {
+        const i = U(r.user_id);
+        if (i >= 0 && r.day && r.cur) payFx.push([i, String(r.day), String(r.cur), Number(r.minor) || 0, Number(r.inr) || 0]);
+      }
+    }
+  }
 
   return {
     generatedAt: new Date().toISOString(),
@@ -573,6 +591,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
     envs,
     testUsers: tests,
     fx: { usdInr: fx.inr.USD ?? 0, date: fx.date, source: fx.source },
+    payFx,
   };
 }
 

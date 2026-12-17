@@ -8,7 +8,7 @@ import db from "~/lib/db.server";
 import { stuData, touchOf } from "./data.server";
 import { type Filters, type StuData, EXTRA_EVENTS, STEPS, addDays, countFrom, todayIst } from "./model";
 import {
-  type Alert, type FeedRow, type OvEnvelope, type OvSection, Refs, alertsFromData, calls, engagement, insights, journeyLabel, kpis,
+  type Alert, type FeedRow, type OvEnvelope, type OvSection, Refs, alertsFromData, calls, dauGrowth, engagement, insights, journeyLabel, kpis,
   maskEmail, overviewDropoffs, overviewFunnel, overviewSources, power, trends, usage,
 } from "./overview";
 import { CHANNELS } from "~/lib/utm-dictionary";
@@ -160,6 +160,7 @@ async function buildSection(d: StuData, section: OvSection, f: Filters): Promise
     case "engagement": body = engagement(d, f, refs); break;
     case "feed": body = await feed(d, f, refs); break;
     case "actives": body = activesSection(d, f, refs); break;
+    case "dau_growth": body = dauGrowth(d, f, todayIst()); break;
     case "alerts": {
       const list = alertsFromData(d, f, refs);
       const z = await zeroToday(d, f);
