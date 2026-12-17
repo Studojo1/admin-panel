@@ -1,12 +1,12 @@
 // The Stu section (new product, studojo.pro) at the root of the admin panel:
 // the admin gate, the shared range / channel / internal controls (kept in the
 // address, so a view can be shared), the reset line, and the drill-down.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useSearchParams } from "react-router";
 import { AdminHeader } from "~/components";
 import { DrillModal, type StuCtx, channelLabel } from "~/components/stu/ui";
 import { useAdminGuard } from "~/lib/auth-guard";
-import { fetchStu } from "~/lib/stu/client";
+import { afterRefresh, fetchStu, fetchStuNewerThan } from "~/lib/stu/client";
 import { type Cell, type Filters, type StuData, addDays, fmtIst, scopeUsers, todayIst } from "~/lib/stu/model";
 
 export function meta() {
@@ -60,11 +60,27 @@ export default function StuLayout() {
     [params, filters, setParams],
   );
 
+  // WARM (17 Dec 2026): Refresh answers at once with the copy the server holds and a newer one is built in the
+  // background; the page reads again once when it is ready (app/lib/stu/refresh-poll.ts).
+  const [newer, setNewer] = useState(false);
+  const watch = useRef<(() => void) | null>(null);
   const load = useCallback(async (fresh: boolean) => {
     setLoading(true);
     setError("");
     try {
-      setData(await fetchStu(fresh));
+      const d = await fetchStu(fresh);
+      setData(d);
+      if (fresh) {
+        watch.current?.();
+        setNewer(true);
+        watch.current = afterRefresh(
+          d.generatedAt,
+          () => {
+            fetchStuNewerThan(d.generatedAt).then(setData, () => {});
+          },
+          () => setNewer(false),
+        );
+      }
     } catch (e: any) {
       setError(e?.message || "Failed to load");
     } finally {
@@ -74,6 +90,7 @@ export default function StuLayout() {
   useEffect(() => {
     if (isAuthorized) load(false);
   }, [isAuthorized, load]);
+  useEffect(() => () => watch.current?.(), []);
 
   if (isPending || isAuthorized === null) {
     return <div className="flex min-h-screen items-center justify-center bg-neutral-50 text-neutral-500">Loading...</div>;
@@ -131,7 +148,7 @@ export default function StuLayout() {
 
         {data && (
           <p className="mb-3 text-xs text-neutral-500">
-            Days are IST. Read {fmtIst(Date.parse(data.generatedAt))}.{data.countFrom ? ` Counting from ${fmtIst(data.countFrom)} (the reset).` : ""} {filters.internal ? "Internal accounts included" : "Excluded: staff (admin, ops), @studojo.com, the test accounts, guests, and any account that shares a browser with one of them"}.
+            Days are IST. Read {fmtIst(Date.parse(data.generatedAt))}.{newer ? " Reading newer data, the page updates by itself." : ""}{data.countFrom ? ` Counting from ${fmtIst(data.countFrom)} (the reset).` : ""} {filters.internal ? "Internal accounts included" : "Excluded: staff (admin, ops), @studojo.com, the test accounts, guests, and any account that shares a browser with one of them"}.
             Every number opens the people behind it.
           </p>
         )}

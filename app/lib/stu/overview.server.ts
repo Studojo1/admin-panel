@@ -6,6 +6,7 @@
 import { sql } from "drizzle-orm";
 import db from "~/lib/db.server";
 import { stuData, touchOf } from "./data.server";
+import { ownTurn } from "~/lib/warm";
 import { type Filters, type StuData, EXTRA_EVENTS, STEPS, addDays, countFrom, todayIst } from "./model";
 import {
   type Alert, type FeedRow, type OvEnvelope, type OvSection, Refs, alertsFromData, calls, dauGrowth, engagement, insights, journeyLabel, kpis,
@@ -145,6 +146,10 @@ export async function overviewSection(section: OvSection, f: Filters, fresh: boo
 async function buildSection(d: StuData, section: OvSection, f: Filters): Promise<OvEnvelope<unknown>> {
   const t0 = Date.now();
   const e = await env();
+  // WARM (17 Dec 2026): each section is worked out on a turn of the event loop of its own. The Overview asks for all
+  // of them at once and, with the dataset in hand, they used to be worked out back to back in one go (several seconds
+  // with nothing else answered, health probes included); now a request that arrives meanwhile waits for one section.
+  await ownTurn();
   const refs = new Refs(d);
   let body: unknown;
   switch (section) {

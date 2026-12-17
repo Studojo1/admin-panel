@@ -3,6 +3,7 @@
 // frame the other Stu pages use, and a number that opens the people behind it.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getToken } from "~/lib/api";
+import { afterRefresh } from "~/lib/stu/client";
 import { type Cell, fmtN } from "~/lib/stu/model";
 import type { OvEnvelope, OvSection } from "~/lib/stu/overview";
 import { CARD, CellMark, type DrillPeople } from "./ui";
@@ -64,12 +65,28 @@ export function useSections(sections: readonly OvSection[], start: string, end: 
   const [state, setState] = useState<Record<string, SectionState>>({});
   const [lastLoad, setLastLoad] = useState<number | null>(null);
   const gen = useRef(0);
+  // WARM (17 Dec 2026): Refresh answers at once with the copy the server holds and a newer one is built in the
+  // background; the sections are read again once when it is ready (app/lib/stu/refresh-poll.ts).
+  const [newer, setNewer] = useState(false);
+  const watch = useRef<(() => void) | null>(null);
+  const reload = useRef<(fresh: boolean) => void>(() => {});
 
   const load = useCallback(
     (fresh: boolean) => {
       const g = ++gen.current;
       setState((s) => Object.fromEntries(sections.map((k) => [k, { env: s[k]?.env ?? null, error: "", loading: true }])));
       const first = fetchSection(sections[0], start, end, internal, fresh);
+      if (fresh) {
+        watch.current?.();
+        setNewer(true);
+        first.then(
+          (env) => {
+            watch.current?.();
+            watch.current = afterRefresh(env.generatedAt, () => reload.current(false), () => setNewer(false));
+          },
+          () => setNewer(false),
+        );
+      }
       const all = sections.map((sec, i) => {
         const p = i === 0 ? first : first.catch(() => null).then(() => fetchSection(sec, start, end, internal, false));
         return p.then(
@@ -83,16 +100,22 @@ export function useSections(sections: readonly OvSection[], start: string, end: 
   );
 
   useEffect(() => {
+    reload.current = load;
     if (!enabled) return;
     load(false);
     const id = window.setInterval(() => load(false), REFRESH_MS);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearInterval(id);
+      watch.current?.();
+      watch.current = null;
+      setNewer(false);
+    };
   }, [enabled, load]);
 
   const S = (k: OvSection): SectionState => state[k] ?? { env: null, error: "", loading: true };
   const anyEnv = sections.map((k) => state[k]?.env).find(Boolean) ?? null;
   const loading = sections.some((k) => state[k]?.loading);
-  return { S, load, loading, lastLoad, anyEnv, generated: anyEnv ? Date.parse(anyEnv.generatedAt) : null };
+  return { S, load, loading, lastLoad, anyEnv, generated: anyEnv ? Date.parse(anyEnv.generatedAt) : null, newer };
 }
 
 export function drillPeople(env: Env): DrillPeople {
