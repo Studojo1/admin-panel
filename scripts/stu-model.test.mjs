@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import {
   STEPS, USER_STEPS, DAILY_METRICS, istDay, stepAt, cohortOf, funnel, sinceReset, countFrom, dailyTable, retention, ratios, dropoffs, sources,
   activity, activeCell, splitKey, visitSource, oldVisitCount, furthestStep, visitorsTrackedFrom, funnelBasis, paidLive, liveDays,
-  markSharedBrowsers, SHARED_BROWSER, signupSourceText, capPct,
+  markSharedBrowsers, SHARED_BROWSER, signupSourceText, capPct, moneyParts, mergeMoney, fmtPersonAmount,
 } from "../app/lib/stu/model.ts";
 
 const ms = (iso) => Date.parse(iso);
@@ -354,4 +354,67 @@ test("device and in-app split: the person's own device first, then the source ro
   assert.equal(splitKey(user({}), "device"), "unknown");
   assert.equal(splitKey(user({ inapp: "instagram" }), "inapp"), "instagram");
   assert.equal(splitKey(user({}), "inapp"), "unknown");
+});
+
+// REV-DRILL (17 Dec 2026, the owner: "when I click revenue right now, I just see the person and channel ... add the
+// amount value near it"). Every person and payment here is made up.
+test("revenue cell: each person's amount on the range's days rides with it, and they add up to the total", () => {
+  const d = data([user({ id: "a" }), user({ id: "b" }), user({ id: "c" })], {
+    act: [
+      ["pay", 0, "2026-11-01", 1, 29900], ["pay", 0, "2026-11-02", 1, 69900], ["pay", 1, "2026-11-02", 1, 269600],
+      ["pay", 2, "2026-11-05", 1, 29900], ["pay_test", 1, "2026-11-02", 1, 9000], ["desk", 2, "2026-11-01", 1, 0],
+    ],
+    payFx: [[1, "2026-11-02", "USD", 2899, 269600]],
+  });
+  const revenue = DAILY_METRICS.find((m) => m.key === "revenue");
+  const scope = new Set([0, 1, 2]);
+  const two = revenue.cell(d, F, new Set(["2026-11-01", "2026-11-02"]), scope);
+  assert.equal(two.v, 369400);
+  assert.deepEqual(two.amounts, { 0: 99800, 1: 269600 });
+  assert.deepEqual(two.paidAs, { 1: [["USD", 2899, 269600]] });
+  assert.equal(Object.values(two.amounts).reduce((x, y) => x + y, 0), two.v);
+  assert.deepEqual([...two.users].sort(), [0, 1], "the people are who they were: only the amounts are new");
+  const one = revenue.cell(d, F, new Set(["2026-11-01"]), scope);
+  assert.deepEqual(one.amounts, { 0: 29900 });
+  assert.equal(one.paidAs, undefined, "the dollar payment was on another day");
+  // Other cells are as before: a count of payers carries no amounts.
+  const payers = DAILY_METRICS.find((m) => m.key === "paid_users").cell(d, F, new Set(["2026-11-02"]), scope);
+  assert.equal(payers.amounts, undefined);
+});
+
+test("revenue by source: each payer's amount since they joined rides with the row's cell", () => {
+  const d = data([user({ id: "a", ch: "search" }), user({ id: "b", ch: "search" }), user({ id: "c", ch: "direct" })], {
+    act: [["pay", 0, "2026-11-01", 1, 29900], ["pay", 0, "2026-11-20", 1, 29900], ["pay", 1, "2026-11-03", 1, 269600]],
+    payFx: [[1, "2026-11-03", "USD", 2899, 269600]],
+  });
+  const rows = Object.fromEntries(sources(d, F, "channel").rows.map((r) => [r.key, r.revenue]));
+  assert.equal(rows.search.v, 329400);
+  assert.deepEqual(rows.search.amounts, { 0: 59800, 1: 269600 }, "every payment of the people who joined in range, as the cell's total counts");
+  assert.deepEqual(rows.search.paidAs, { 1: [["USD", 2899, 269600]] });
+  assert.deepEqual(rows.direct.amounts, {});
+  assert.equal(rows.direct.v, 0);
+  // Rows folded into one ("Other" on the Overview) keep every person's amount.
+  assert.deepEqual(mergeMoney([rows.search, rows.direct]), { amounts: { 0: 59800, 1: 269600 }, paidAs: { 1: [["USD", 2899, 269600]] } });
+  assert.deepEqual(mergeMoney([{ v: 1, users: [0] }]), {}, "cells with no amounts stay without");
+});
+
+test("money parts: two payments in one currency are one line; the reset renumbers the people", () => {
+  const d = data([user({ id: "a" }), user({ id: "b", joined: ms("2026-11-04T05:00:00Z"), created: ms("2026-11-04T05:00:00Z") })], {
+    act: [["pay", 1, "2026-11-04", 1, 269600], ["pay", 1, "2026-11-06", 1, 93000], ["desk", 0, "2026-10-20", 1, 0]],
+    payFx: [[1, "2026-11-04", "USD", 2899, 269600], [1, "2026-11-06", "USD", 1000, 93000], [0, "2026-10-20", "USD", 500, 46500]],
+  });
+  assert.deepEqual(moneyParts(d, new Map([[1, 362600]])), { amounts: { 1: 362600 }, paidAs: { 1: [["USD", 3899, 362600]] } });
+  const after = sinceReset(d, ms("2026-11-03T00:00:00+05:30"));
+  assert.deepEqual(after.users.map((u) => u.id), ["b"], "a has nothing after the line");
+  assert.deepEqual(after.payFx, [[0, "2026-11-04", "USD", 2899, 269600], [0, "2026-11-06", "USD", 1000, 93000]]);
+});
+
+test("a person's amount: rupees as the totals show them, another currency as paid with the rupees beside it", () => {
+  assert.equal(fmtPersonAmount(29900), "₹299");
+  assert.equal(fmtPersonAmount(323069900), "₹32,30,699");
+  assert.equal(fmtPersonAmount(269600, [["USD", 2899, 269600]]), "$28.99 (≈ ₹2,696)");
+  assert.equal(fmtPersonAmount(299500, [["USD", 2899, 269600]]), "₹2,995 (incl. $28.99)", "part in rupees, part in dollars");
+  assert.equal(fmtPersonAmount(25300, [["AED", 1000, 25300]]), "AED 10.00 (≈ ₹253)");
+  assert.equal(fmtPersonAmount(0), "₹0");
+  assert.ok(!/[\u2013\u2014]/.test(fmtPersonAmount(299500, [["USD", 2899, 269600]])));
 });

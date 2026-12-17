@@ -43,6 +43,9 @@ export default [
   // Email (17 Nov 2026): Stu's emails to students from due to paid, the health strip, each kind, placement, against WhatsApp.
   route("email-funnel", "routes/email-funnel.tsx"),
   route("api/email-funnel", "routes/api.email-funnel.tsx"),
+  // Referrals (17 Dec 2026): invite a friend, from the invite shown to the gift given, by day and by inviter; read only.
+  route("referrals", "routes/referrals.tsx"),
+  route("api/referrals", "routes/api.referrals.tsx"),
   // Recordings (5 Nov 2026): session replays of the website and the platform, kept 30 days; its own range control.
   route("recordings", "routes/recordings.tsx"),
   route("api/recordings", "routes/api.recordings.tsx"),
