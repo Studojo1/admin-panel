@@ -122,8 +122,12 @@ jobs:
           # The dashboard holds the student data in memory and builds the next copy
           # beside the old one; at 512Mi both pods hit Node's ~250 MB heap together
           # (prod 2 Dec 2026, 01:47 IST, 503). 1Gi with a 768 MB heap.
+          # A dataset build blocked "/" for up to a minute on a 500m CPU limit, so the
+          # liveness probe killed the pod mid-build (17 Dec 2026: 116 and 56 restarts
+          # in two days, each one a cold cache and a slow first load). 1.5 CPU to build
+          # faster, and restart only after about 3 minutes without an answer.
           kubectl patch deployment/${{ env.APP_NAME }} -n staging --type=strategic -p \
-            '{"spec":{"template":{"spec":{"containers":[{"name":"${{ env.APP_NAME }}","resources":{"requests":{"cpu":"100m"},"limits":{"memory":"1Gi"}},"env":[{"name":"NODE_OPTIONS","value":"--max-old-space-size=768"}],"livenessProbe":{"timeoutSeconds":10,"failureThreshold":6},"readinessProbe":{"timeoutSeconds":5}}]}}}}'
+            '{"spec":{"template":{"spec":{"containers":[{"name":"${{ env.APP_NAME }}","resources":{"requests":{"cpu":"250m"},"limits":{"cpu":"1500m","memory":"1Gi"}},"env":[{"name":"NODE_OPTIONS","value":"--max-old-space-size=768"}],"livenessProbe":{"timeoutSeconds":20,"failureThreshold":18},"readinessProbe":{"timeoutSeconds":10,"failureThreshold":6}}]}}}}'
           kubectl set image deployment/${{ env.APP_NAME }} ${{ env.APP_NAME }}=${{ env.REGISTRY }}/${{ env.APP_NAME }}:${{ env.IMAGE_TAG }} -n staging
           kubectl rollout status deployment/${{ env.APP_NAME }} -n staging --timeout=10m || {
             echo "Rollout failed or timed out. Checking pod status..."
