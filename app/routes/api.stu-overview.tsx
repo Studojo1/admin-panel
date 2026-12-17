@@ -2,7 +2,7 @@
  * Stu Overview, one section per call (the admin root loads all nine in parallel).
  * Read only, admin only.
  *
- * GET /api/stu/overview?section=kpis|funnel|trends|sources|calls|dropoffs|engagement|feed|alerts
+ * GET /api/stu/overview?section=kpis|funnel|trends|sources|calls|dropoffs|engagement|feed|alerts|dau_growth
  *                       &start=YYYY-MM-DD&end=YYYY-MM-DD[&internal=1][&fresh=1]
  */
 import type { Route } from "./+types/api.stu-overview";

@@ -1,7 +1,7 @@
 // Stu Overview: the admin root and the landing page after login. Rebuilt on
 // 2 Nov 2026 in the old admin's look (owner: "streamline it better for me to
 // view"): what needs action, five headline cards, what is going on, one 30-day
-// chart, a short funnel and the top sources, then links to the deep pages.
+// chart, a short funnel and the top sources, the average DAU growth (17 Dec 2026), then links to the deep pages.
 // Calls, engagement, power users, retention, the drop-off detail and the live
 // feed moved to /usage (app/routes/stu-usage.tsx). Same API (/api/stu/overview,
 // one section per call, re-read every 60 s), same numbers, and every number
@@ -23,6 +23,7 @@ import { getToken } from "~/lib/api";
 import { useAdminGuard } from "~/lib/auth-guard";
 import { type Cell, addDays, fmtInr, fmtN, todayIst } from "~/lib/stu/model";
 import { type Alert, type FunnelBar, type Insight, type KpiTile, type OvSection, type SourceRow, funnelBasis } from "~/lib/stu/overview";
+import { type DauGrowthBody, type GrowthBucket, type GrowthPoint, GROWTH_BUCKETS, growthText } from "~/lib/stu/dau-growth";
 import type { VendorsReport } from "~/lib/vendors/model";
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, BarElement, BarController, LineController, Tooltip, Filler);
@@ -34,7 +35,7 @@ export function meta() {
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 /** Stu went live on studojo.com on this IST day. */
 const LAUNCH_DAY = "2026-11-03";
-const SECTIONS: readonly OvSection[] = ["kpis", "alerts", "insights", "trends", "usage", "funnel", "sources"];
+const SECTIONS: readonly OvSection[] = ["kpis", "alerts", "insights", "trends", "usage", "funnel", "sources", "dau_growth"];
 
 type RangeKey = "today" | "yesterday" | "7d" | "30d" | "launch" | "custom";
 const RANGES: { key: RangeKey; label: string }[] = [
@@ -68,6 +69,7 @@ const PAGES = [
   { to: "/auditor", label: "Auditor", note: "Everything that failed, with who and why", fresh: true },
   { to: "/visitors", label: "Visitors", note: "Real people, crawlers, sources and drop-offs", fresh: true },
   { to: "/reach", label: "Reach", note: "Who got 2 messages this week, WhatsApp or email, and who did not", fresh: true },
+  { to: "/referrals", label: "Referrals", note: "Invites shared, friends who signed up, credits given", fresh: true },
 ];
 
 const SERIES = { signups: "#10b981", onboarded: "#f59e0b", active: "#ec4899", paid: "#a855f7" };
@@ -223,6 +225,9 @@ export default function StuOverview() {
           <div id="funnel" className="scroll-mt-28"><ShortFunnel s={S("funnel")} drill={openDrill} qs={qs} /></div>
           <div id="sources" className="scroll-mt-28"><TopSources s={S("sources")} drill={openDrill} qs={qs} /></div>
         </div>
+
+        {/* DAU-GROWTH (17 Dec 2026): average DAU per bucket (day, 3 days, week) and its change from the bucket before. */}
+        <div id="dau-growth" className="mt-6 scroll-mt-28"><DauGrowth s={S("dau_growth")} /></div>
 
         <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
           {PAGES.map((l) => (
@@ -690,3 +695,173 @@ function TopSources({ s, drill, qs }: { s: SectionState; drill: Drill; qs: strin
     </Card>
   );
 }
+
+// ------------------------------------------------------ average DAU growth
+
+/** "11 Dec", "11 to 13 Dec", "29 Nov to 1 Dec": a bucket's days. */
+function bucketLabel(p: Pick<GrowthPoint, "from" | "to">): string {
+  if (p.from === p.to) return dayLabel(p.to);
+  return p.from.slice(0, 7) === p.to.slice(0, 7) ? `${Number(p.from.slice(8))} to ${dayLabel(p.to)}` : `${dayLabel(p.from)} to ${dayLabel(p.to)}`;
+}
+
+/** Writes each bar's change above it; only when the bars are few enough to read. */
+const growthLabels = {
+  id: "ovGrowthLabels",
+  afterDatasetsDraw(chart: any) {
+    const o = chart.options.plugins?.ovGrowthLabels;
+    const meta = chart.getDatasetMeta(0);
+    if (!o?.texts || meta.data.length > o.max) return;
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.font = "600 11px Satoshi, ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    meta.data.forEach((bar: any, i: number) => {
+      const t = o.texts[i];
+      if (!t) return;
+      ctx.fillStyle = t.color;
+      ctx.fillText(t.text, bar.x, bar.y - 4);
+    });
+    ctx.restore();
+  },
+};
+
+/**
+ * DAU-GROWTH (17 Dec 2026, the owner: "average DAU growth ... how our DAU has increased per day, per 3 days, per week").
+ * One series on one axis: the average DAU of each bucket. The change from the bucket before is in the hover, above the
+ * bar when there is room, and in the table under the chart. Whole IST days only (app/lib/stu/dau-growth.ts).
+ */
+function DauGrowth({ s }: { s: SectionState }) {
+  const [bucket, setBucket] = useState<GrowthBucket>("day");
+  const t = PALETTE;
+  return (
+    <Card
+      title="Average DAU growth"
+      sub="Average daily active students in each bucket, and the change from the bucket before. Active is the Active students card's count: the student did something themselves that IST day."
+      s={s}
+      minH={260}
+      right={<Seg label="Bucket" value={bucket} onChange={setBucket} options={GROWTH_BUCKETS.map((b) => ({ v: b.key, l: b.label }))} />}
+    >
+      {(env) => {
+        const body = env.body as DauGrowthBody;
+        const sr = body.series[bucket];
+        const def = GROWTH_BUCKETS.find((b) => b.key === bucket)!;
+        const notes = (
+          <div className="mt-3 flex flex-col gap-1 text-xs text-neutral-500">
+            {body.widened && body.days > 0 && <span>Your range is under a week, so this shows the {body.days} full days to {dayLabel(body.end)}.</span>}
+            {body.today && <span>Today ({dayLabel(body.today.day)}) is not over, so it is in no bucket. DAU so far today: <b className="tnum text-neutral-800">{fmtN(body.today.dau)}</b>.</span>}
+          </div>
+        );
+        if (!sr.points.length) {
+          return (
+            <div>
+              <p className="text-sm text-neutral-500">
+                {body.days > 0 ? `Not enough full days yet for a ${def.days}-day bucket (${body.days} full day${body.days === 1 ? "" : "s"} counted to ${dayLabel(body.end)}).` : "No full day has been counted yet."}
+              </p>
+              {notes}
+            </div>
+          );
+        }
+        const bars = [...(sr.before ? [{ ...sr.before, base: true }] : []), ...sr.points.map((p) => ({ ...p, base: false }))];
+        const last = sr.points[sr.points.length - 1];
+        const first = sr.before ?? sr.points[0];
+        const what = def.days === 1 ? "DAU" : "Average DAU";
+        const tone = (g: number | null) => (g == null || g === 0 ? t.muted : g > 0 ? t.up : t.down);
+        const data = {
+          labels: bars.map(bucketLabel),
+          datasets: [{
+            type: "bar" as const, label: what, data: bars.map((b) => b.avg),
+            backgroundColor: bars.map((b) => (b.base ? t.neutral : SERIES.active)), hoverBackgroundColor: bars.map((b) => (b.base ? "#a3a3a3" : "#db2777")),
+            borderRadius: 4, maxBarThickness: 36, categoryPercentage: 0.82, barPercentage: 0.9,
+          }],
+        };
+        const options: any = {
+          responsive: true, maintainAspectRatio: false, animation: false,
+          interaction: { mode: "index", intersect: false },
+          layout: { padding: { top: 18 } },
+          plugins: {
+            legend: { display: false },
+            ovGrowthLabels: { max: 14, texts: bars.map((b) => (b.base || b.growth == null ? null : { text: growthText(b.growth), color: tone(b.growth) })) },
+            tooltip: {
+              backgroundColor: "#fff", borderColor: t.ink, borderWidth: 2, titleColor: t.ink, bodyColor: t.ink, footerColor: t.ink2, padding: 10, displayColors: false,
+              callbacks: {
+                title: (items: any[]) => {
+                  const b = bars[items[0]?.dataIndex];
+                  return b ? bucketLabel(b) + (b.from === b.to ? "" : ` (${def.days} days)`) : "";
+                },
+                label: (c: any) => `${what} ${fmtN1(c.parsed.y)}`,
+                footer: (items: any[]) => {
+                  const k = items[0]?.dataIndex ?? -1;
+                  const b = bars[k];
+                  if (!b) return "";
+                  if (b.base) return "Before your range: what the first bucket is set against";
+                  if (b.growth == null) return k === 0 ? "Nothing earlier to set it against" : "Nobody was active in the bucket before";
+                  return `${b.growth > 0 ? "▲ " : b.growth < 0 ? "▼ " : ""}${growthText(b.growth)} from ${bucketLabel(bars[k - 1])} (${fmtN1(bars[k - 1].avg)})`;
+                },
+              },
+            },
+          },
+          scales: {
+            x: { grid: { display: false }, border: { color: t.ink, width: 2 }, ticks: { color: t.muted, maxTicksLimit: 10, maxRotation: 0, font: { size: 11 } } },
+            y: { beginAtZero: true, grid: { color: t.grid }, border: { display: false }, ticks: { color: t.muted, precision: 0, maxTicksLimit: 5, font: { size: 11 }, callback: (v: any) => fmtN(Number(v)) } },
+          },
+        };
+        const g = sr.avgGrowth;
+        return (
+          <div>
+            <div className="grid gap-x-6 gap-y-4 lg:grid-cols-[minmax(220px,280px)_minmax(0,1fr)]">
+              <div>
+                <div className="flex items-baseline gap-2">
+                  {g != null && g !== 0 && <span aria-hidden className={`text-lg ${g > 0 ? "text-emerald-700" : "text-red-600"}`}>{g > 0 ? "▲" : "▼"}</span>}
+                  <span className="tnum font-['Clash_Display'] text-4xl font-semibold tracking-tight text-neutral-950 md:text-5xl">{growthText(g)}</span>
+                </div>
+                <div className="mt-1 text-sm font-semibold text-neutral-800">average DAU growth {def.per}</div>
+                <p className="mt-2 text-xs leading-relaxed text-neutral-500">
+                  {g == null
+                    ? `Nothing earlier to set ${sr.points.length === 1 ? "this bucket" : "these buckets"} against${body.countFromDay ? `: counting starts ${dayLabel(body.countFromDay)}` : ""}.`
+                    : `The mean of ${sr.changes} ${def.days === 1 ? "day to day" : def.days === 7 ? "week to week" : "bucket to bucket"} change${sr.changes === 1 ? "" : "s"}, ${bucketLabel({ from: sr.points[0].from, to: last.to })}.`}
+                </p>
+                {sr.net != null && (
+                  <p className="mt-2 text-xs leading-relaxed text-neutral-500">
+                    {what} went from <b className="tnum text-neutral-800">{fmtN1(first.avg)}</b> ({bucketLabel(first)}) to <b className="tnum text-neutral-800">{fmtN1(last.avg)}</b> ({bucketLabel(last)}): {growthText(sr.net)} overall.
+                  </p>
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="mb-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-neutral-700">
+                  <span className="flex items-center gap-1.5"><span className="inline-block h-2.5 w-3 rounded-sm" style={{ background: SERIES.active }} />{what}{def.days === 1 ? "" : `, ${def.days}-day buckets`}</span>
+                  {sr.before && <span className="flex items-center gap-1.5 text-neutral-500"><span className="inline-block h-2.5 w-3 rounded-sm" style={{ background: t.neutral }} />the bucket before your range</span>}
+                  <span className="text-neutral-500">{body.days} full days, {dayLabel(body.start)} to {dayLabel(body.end)}, IST</span>
+                </div>
+                <div className="h-56 md:h-60"><Chart type="bar" data={data as any} options={options} plugins={[growthLabels]} /></div>
+              </div>
+            </div>
+            <details className="mt-3 text-xs">
+              <summary className="cursor-pointer font-semibold text-purple-700 underline underline-offset-2">The numbers</summary>
+              <div className="mt-2 max-h-64 overflow-auto">
+                <table className="tnum w-full max-w-xl text-sm">
+                  <thead className="text-left text-[11px] font-bold uppercase tracking-wide text-neutral-500">
+                    <tr><th className="px-1 pb-1.5">{def.days === 1 ? "Day" : "Bucket"}</th><th className="px-1 pb-1.5 text-right">{what}</th><th className="px-1 pb-1.5 text-right">Change</th></tr>
+                  </thead>
+                  <tbody>
+                    {[...bars].reverse().map((b) => (
+                      <tr key={b.from} className="row-hover border-t-2 border-neutral-100">
+                        <td className="px-1 py-1.5 text-neutral-900">{bucketLabel(b)}{b.base && <span className="text-neutral-500"> (before your range)</span>}</td>
+                        <td className="px-1 py-1.5 text-right font-bold">{fmtN1(b.avg)}</td>
+                        <td className={`px-1 py-1.5 text-right ${b.growth == null || b.growth === 0 ? "text-neutral-500" : b.growth > 0 ? "text-emerald-700" : "text-red-600"}`}>{b.base || b.growth == null ? "" : growthText(b.growth)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+            {notes}
+          </div>
+        );
+      }}
+    </Card>
+  );
+}
+
+/** A count that may carry one decimal (an average): "156", "156.3". */
+const fmtN1 = (n: number): string => (Number.isInteger(n) ? fmtN(n) : n.toLocaleString("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 }));

@@ -2,7 +2,7 @@
 // opens the people behind it, the source note and the drill-down list.
 import { Link, useOutletContext } from "react-router";
 import { CHANNELS } from "~/lib/utm-dictionary";
-import { type Cell, type Filters, type StuData, type WireUser, type WireVisitor, fmtIst, fmtN, istDay, trackedFromText } from "~/lib/stu/model";
+import { type Cell, type Filters, type StuData, type WireUser, type WireVisitor, fmtInr, fmtIst, fmtN, fmtPersonAmount, istDay, trackedFromText } from "~/lib/stu/model";
 
 export interface StuCtx {
   data: StuData;
@@ -82,7 +82,11 @@ export interface DrillPeople {
 }
 
 export function DrillModal({ title, cell, data, onClose }: { title: string; cell: Cell; data: DrillPeople; onClose: () => void }) {
-  const users = cell.users.map((i) => ({ i, u: data.users[i] })).filter((x) => x.u).sort((a, b) => b.u.joined - a.u.joined);
+  // REV-DRILL (17 Dec 2026, the owner: "when I click revenue right now, I just see the person and channel ... add the
+  // amount value near it"): a money cell lists each person's amount beside them, the biggest first.
+  const money = cell.amounts;
+  const users = cell.users.map((i) => ({ i, u: data.users[i] })).filter((x) => x.u)
+    .sort((a, b) => (money ? (money[b.i] ?? 0) - (money[a.i] ?? 0) : 0) || b.u.joined - a.u.joined);
   const visitors = cell.visitors ?? [];
   return (
     <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/40 p-4 pt-16" onClick={onClose}>
@@ -91,7 +95,7 @@ export function DrillModal({ title, cell, data, onClose }: { title: string; cell
           <div>
             <h2 className="font-['Clash_Display'] text-lg font-bold">{title}</h2>
             <p className="text-xs text-neutral-500">
-              {fmtN(cell.v)} shown; {users.length} people{visitors.length ? `, ${visitors.length} visitors` : ""} behind it
+              {money ? fmtInr(cell.v) : fmtN(cell.v)} shown; {users.length} people{visitors.length ? `, ${visitors.length} visitors` : ""} behind it{money ? ", biggest amount first" : ""}
             </p>
           </div>
           <button onClick={onClose} className="rounded-lg border-2 border-neutral-900 px-3 py-1 text-sm font-semibold hover:bg-neutral-100">Close</button>
@@ -100,7 +104,7 @@ export function DrillModal({ title, cell, data, onClose }: { title: string; cell
           {users.length > 0 && (
             <table className="w-full text-sm">
               <thead className="sticky top-0 bg-white text-left text-xs uppercase text-neutral-500">
-                <tr><th className="px-4 py-2">Person</th><th className="px-4 py-2">Joined (IST)</th><th className="px-4 py-2">Channel</th><th className="px-4 py-2" /></tr>
+                <tr><th className="px-4 py-2">Person</th>{money && <th className="px-4 py-2 text-right">Amount</th>}<th className="px-4 py-2">Joined (IST)</th><th className="px-4 py-2">Channel</th><th className="px-4 py-2" /></tr>
               </thead>
               <tbody>
                 {users.map(({ i, u }) => (
@@ -109,6 +113,11 @@ export function DrillModal({ title, cell, data, onClose }: { title: string; cell
                       <div className="font-medium text-neutral-900">{u.email || u.id}</div>
                       <div className="text-xs text-neutral-500">{u.name}{u.internal ? ` · internal: ${u.internal}` : ""}{u.existing ? " · older account" : ""}</div>
                     </td>
+                    {money && (
+                      <td className="px-4 py-2 text-right font-semibold tabular-nums whitespace-nowrap text-neutral-900" title={cell.paidAs?.[i] ? "Paid in another currency; the rupees are at the day's ECB rate, as the total counts them" : undefined}>
+                        {fmtPersonAmount(money[i] ?? 0, cell.paidAs?.[i])}
+                      </td>
+                    )}
                     <td className="px-4 py-2 whitespace-nowrap text-neutral-700">{fmtIst(u.joined)}</td>
                     <td className="px-4 py-2 text-neutral-700">{channelLabel(u.ch)}</td>
                     <td className="px-4 py-2 text-right"><Link to={`/journeys?u=${encodeURIComponent(u.id)}`} onClick={onClose} className="text-violet-700 hover:underline">Journey</Link></td>
