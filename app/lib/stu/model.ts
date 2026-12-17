@@ -214,7 +214,30 @@ export interface StuData {
 // --------------------------------------------------------------------- time
 
 export const IST_OFFSET_MS = 330 * 60_000;
-export const istDay = (ms: number): string => new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+const DAY_MS = 86_400_000;
+const dayText = new Map<number, string>();
+/**
+ * The IST calendar day of a time. WARM (17 Dec 2026): a page asks this millions of times and making a Date and its ISO
+ * text each time was the largest single cost of the Overview's sections, so each day's text is made once and kept.
+ */
+export const istDay = (ms: number): string => {
+  const n = Math.floor(Math.trunc(ms + IST_OFFSET_MS) / DAY_MS);
+  let s = dayText.get(n);
+  if (s === undefined) {
+    s = new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+    if (dayText.size < 20_000) dayText.set(n, s);
+  }
+  return s;
+};
+/**
+ * Adds to a map's list in place. WARM (17 Dec 2026): `m.set(k, [...(m.get(k) ?? []), v])` copies the list on every
+ * add, which is quadratic: 100,000 visitors in a handful of channels held the server for most of a second.
+ */
+const pushTo = <K, V>(m: Map<K, V[]>, k: K, v: V): void => {
+  const list = m.get(k);
+  if (list) list.push(v);
+  else m.set(k, [v]);
+};
 export const addDays = (day: string, n: number): string => {
   const d = new Date(day + "T00:00:00Z");
   d.setUTCDate(d.getUTCDate() + n);
@@ -1101,23 +1124,23 @@ export function dropoffs(d: StuData, f: Filters): { stuck: { key: string; n: str
   const stuckMap = new Map<number, number[]>();
   for (const i of cohort) {
     const k = furthestStep(d, d.users[i]);
-    stuckMap.set(k, [...(stuckMap.get(k) ?? []), i]);
+    pushTo(stuckMap, k, i);
   }
   const stuck = USER_STEPS.map((s, idx) => ({ key: s.key, n: s.n, label: s.label, cell: cellOf(stuckMap.get(idx) ?? []) }));
   const calls = d.calls.filter((c) => set.has(c[0]) && NON_DESK(c));
   const byOutcome = new Map<string, WireCall[]>();
   for (const c of calls) {
     const o = callOutcome(c);
-    byOutcome.set(o, [...(byOutcome.get(o) ?? []), c]);
+    pushTo(byOutcome, o, c);
   }
   const callOutcomes = [...byOutcome.entries()].sort((a, b) => b[1].length - a[1].length)
     .map(([key, cs]) => ({ key, cell: cellOf(cs.map((c) => c[0]), cs.length) }));
   const fails = d.fails.filter(([u]) => set.has(u));
   const failReasons = new Map<string, number[]>();
-  for (const [u, , r] of fails) failReasons.set(r || "unknown", [...(failReasons.get(r || "unknown") ?? []), u]);
+  for (const [u, , r] of fails) pushTo(failReasons, r || "unknown", u);
   for (const c of calls.filter((c) => c[2] === "failed")) {
     const r = `server: ${(c[3] || "error").slice(0, 40)}`;
-    failReasons.set(r, [...(failReasons.get(r) ?? []), c[0]]);
+    pushTo(failReasons, r, c[0]);
   }
   const tried = cellOf([...calls.map((c) => c[0]), ...fails.map(([u]) => u)]);
   const peopleWith = (o: string) => cellOf((byOutcome.get(o) ?? []).map((c) => c[0]));
@@ -1157,7 +1180,7 @@ export function sources(d: StuData, f: Filters, by: string) {
   const groups = new Map<string, number[]>();
   for (const i of cohort) {
     const k = splitKey(d.users[i], by);
-    groups.set(k, [...(groups.get(k) ?? []), i]);
+    pushTo(groups, k, i);
   }
   const set = new Set(cohort);
   const rev = new Map<number, number>();
@@ -1178,7 +1201,7 @@ export function sources(d: StuData, f: Filters, by: string) {
       if (!visitorInScope(v, d, f)) continue;
       if (!(v.days.visited_home ?? []).some((x) => days.has(x))) continue;
       const ch = v.u >= 0 ? d.users[v.u]?.ch ?? v.ch : v.ch;
-      vis.set(ch, [...(vis.get(ch) ?? []), v.id]);
+      pushTo(vis, ch, v.id);
     }
   }
   return { rows, visitors: vis, cohort };
@@ -1227,7 +1250,7 @@ export function retention(d: StuData, f: Filters, orLater: boolean, by: "week" |
   const weeks = new Map<string, number[]>();
   for (const i of cohort) {
     const w = by === "day" ? istDay(d.users[i].joined) : weekOf(istDay(d.users[i].joined));
-    weeks.set(w, [...(weeks.get(w) ?? []), i]);
+    pushTo(weeks, w, i);
   }
   return [...weeks.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([week, us]) => {
     const row: RetentionRow = { week, size: cellOf(us), d: {} };
@@ -1273,20 +1296,40 @@ export function countFrom(raw: string | undefined): number {
  * who joined before it joins at their first time after it. Pure.
  */
 export function sinceReset(d: StuData, from: number): StuData {
+  const steps = sinceResetSteps(d, from);
+  for (;;) {
+    const r = steps.next();
+    if (r.done) return r.value;
+  }
+}
+
+/**
+ * sinceReset in steps. WARM (17 Dec 2026): each `yield` is a place the server may rest for a turn of the event loop
+ * (data.server.ts build), so the whole pass over a large dataset is not one long hold. sinceReset runs the same steps
+ * straight through: one implementation, the same result.
+ */
+export function* sinceResetSteps(d: StuData, from: number): Generator<void, StuData, void> {
   const fromDay = istDay(from);
   const times = <T extends Partial<Record<string, number>>>(o: T): T =>
     Object.fromEntries(Object.entries(o).filter(([, v]) => v != null && v >= from)) as T;
   const act = d.act.filter((a) => a[2] >= fromDay);
+  yield;
   const calls = d.calls.filter((c) => c[4] >= from);
   const fails = d.fails.filter((f) => f[1] >= from);
-  const visitors = d.visitors
-    .map((v) => ({
+  const visitors: WireVisitor[] = [];
+  for (let k = 0; k < d.visitors.length; k++) {
+    if (k % 20_000 === 19_999) yield;
+    const v = d.visitors[k];
+    const kept = {
       ...v,
       first: times(v.first),
-      days: Object.fromEntries(Object.entries(v.days).map(([k, ds]) => [k, (ds ?? []).filter((x) => x >= fromDay)]).filter(([, ds]) => ds.length)),
-    }))
-    .filter((v) => Object.keys(v.first).length > 0 || Object.keys(v.days).length > 0);
+      days: Object.fromEntries(Object.entries(v.days).map(([key, ds]) => [key, (ds ?? []).filter((x) => x >= fromDay)]).filter(([, ds]) => ds.length)),
+    };
+    if (Object.keys(kept.first).length > 0 || Object.keys(kept.days).length > 0) visitors.push(kept);
+  }
+  yield;
   const people = d.users.map((u) => ({ ...u, t: times(u.t), j: times(u.j), testPaid: u.testPaid != null && u.testPaid >= from ? u.testPaid : null }));
+  yield;
   // Each person's first time from `from` on, from everything that still names them. ADMIN-FIX (5 Nov 2026): the
   // first exact time wins; a day-level row (activity counted by IST day) only knows the date, so its 00:00 is used
   // only when nothing exact exists, or when that day is earlier than the first exact time's day.
@@ -1299,7 +1342,16 @@ export function sinceReset(d: StuData, from: number): StuData {
     if (u.joined >= from) seen(exact, i, u.joined);
     for (const v of [...Object.values(u.t), ...Object.values(u.j), u.testPaid]) if (v != null) seen(exact, i, v);
   });
-  for (const a of act) seen(byDay, a[1], Math.max(from, Date.parse(`${a[2]}T00:00:00+05:30`)));
+  yield;
+  // WARM (17 Dec 2026): a day's 00:00 IST is parsed once, not once per activity row.
+  const midnight = new Map<string, number>();
+  const midnightOf = (day: string): number => {
+    let t = midnight.get(day);
+    if (t === undefined) midnight.set(day, (t = Date.parse(`${day}T00:00:00+05:30`)));
+    return t;
+  };
+  for (const a of act) seen(byDay, a[1], Math.max(from, midnightOf(a[2])));
+  yield;
   for (const c of calls) seen(exact, c[0], c[4]);
   for (const f of fails) seen(exact, f[0], f[1]);
   for (const v of visitors) {
@@ -1308,6 +1360,7 @@ export function sinceReset(d: StuData, from: number): StuData {
     if (ts.length) seen(exact, v.u, Math.min(...ts));
     else seen(byDay, v.u, from);
   }
+  yield;
   const first = new Map<number, number>();
   for (const i of new Set([...exact.keys(), ...byDay.keys()])) {
     const e = exact.get(i);
@@ -1317,14 +1370,20 @@ export function sinceReset(d: StuData, from: number): StuData {
   const keep = [...first.keys()].sort((a, b) => a - b);
   const at = new Map(keep.map((old, n) => [old, n]));
   const re = (i: number) => at.get(i) ?? -1;
+  const users = keep.map((i) => (people[i].joined >= from ? people[i] : { ...people[i], joined: first.get(i)! }));
+  yield;
+  const visitorsOut = visitors.map((v) => ({ ...v, u: v.u >= 0 ? re(v.u) : -1 }));
+  yield;
+  const actOut = act.map((a): Act => [a[0], re(a[1]), a[2], a[3], a[4]]);
+  yield;
   return {
     ...d,
     countFrom: from,
     journeyStart: d.journeyStart == null ? null : Math.max(d.journeyStart, from),
     journeyLiveStart: d.journeyLiveStart == null ? d.journeyLiveStart : Math.max(d.journeyLiveStart, from),
-    users: keep.map((i) => (people[i].joined >= from ? people[i] : { ...people[i], joined: first.get(i)! })),
-    visitors: visitors.map((v) => ({ ...v, u: v.u >= 0 ? re(v.u) : -1 })),
-    act: act.map((a): Act => [a[0], re(a[1]), a[2], a[3], a[4]]),
+    users,
+    visitors: visitorsOut,
+    act: actOut,
     calls: calls.map((c): WireCall => [re(c[0]), c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]]),
     fails: fails.map((f): WireFail => [re(f[0]), f[1], f[2]]),
     ...(d.payFx ? { payFx: d.payFx.filter((p) => p[1] >= fromDay).map((p): PayFx => [re(p[0]), p[1], p[2], p[3], p[4]]) } : {}),

@@ -106,7 +106,7 @@ export default function StuOverview() {
   };
   const setRange = (key: RangeKey) => setParam(key === "custom" ? { range: key, start, end } : { range: key === "today" ? null : key, start: null, end: null });
 
-  const { S, load, loading, generated, anyEnv } = useSections(SECTIONS, start, end, internal, Boolean(isAuthorized));
+  const { S, load, loading, generated, anyEnv, newer } = useSections(SECTIONS, start, end, internal, Boolean(isAuthorized));
   const [drill, setDrill] = useState<{ title: string; cell: Cell; env: Env } | null>(null);
   const openDrill: Drill = (title, cell, env) => setDrill({ title, cell, env });
 
@@ -187,7 +187,8 @@ export default function StuOverview() {
               <button type="button" onClick={() => load(true)} disabled={loading} className="font-semibold text-neutral-700 underline decoration-neutral-300 underline-offset-2 hover:decoration-purple-500 disabled:opacity-50">
                 {loading ? "Reading" : "Refresh"}
               </button>
-              <span title="The page re-reads every 60 s">{generated ? `Updated ${istTime(generated)} IST` : "Reading"}</span>
+              <span title="When the data was read from the database. The server reads it again every 10 minutes; the page re-reads every 60 s">{generated ? `Updated ${istTime(generated)} IST` : "Reading"}</span>
+              {newer && <span className="font-semibold text-purple-700">Reading newer data</span>}
             </div>
           </div>
         </div>

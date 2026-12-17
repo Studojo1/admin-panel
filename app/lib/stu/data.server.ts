@@ -12,13 +12,14 @@ import { sql } from "drizzle-orm";
 import db from "~/lib/db.server";
 import { CHANNELS, channelOf } from "~/lib/utm-dictionary";
 import { swrCache } from "~/lib/swr-cache";
-import { STU_FRESH_MS, STU_MAX_STALE_MS, STU_WORK_MEM } from "./cache-policy";
+import { type Pacer, type WarmLoop, ownTurn, pacer, warmLoop } from "~/lib/warm";
+import { STU_FRESH_MS, STU_MAX_STALE_MS, STU_WARM_EVERY_MS, STU_WARM_FIRST_MS, STU_WARM_RETRY_MS, STU_WORK_MEM } from "./cache-policy";
 import { type FxRates, inrPaiseSql } from "~/lib/fx";
 import { inrRates } from "~/lib/fx.server";
 import {
   ACTIVITY_EVENTS, ANON_STEPS, EXTRA_EVENTS, JOURNEY_NAME_TO_STEP, STEPS, USER_STEPS,
   type Act, type JourneyStepRow, type PayFx, type StuData, type Touch, type WireCall, type WireFail, type WireUser, type WireVisitor,
-  countFrom, markSharedBrowsers, sinceReset,
+  countFrom, markSharedBrowsers, sinceResetSteps,
 } from "./model";
 
 export { SHARED_BROWSER } from "./model";
@@ -115,7 +116,11 @@ export function channelOfTouch(raw: any): string {
   return channelOf(t.source, t.medium, host);
 }
 
-async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
+/**
+ * WARM (17 Dec 2026): the row loops below rest for a turn of the event loop whenever they have held it for about
+ * 10 ms (`pace`), so a health probe or another page is answered while the dataset is built. The numbers are the same.
+ */
+async function load(q: Q, from: number, fx: FxRates, pace: Pacer = pacer()): Promise<StuData> {
   // ADMIN-FIX (5 Nov 2026): the journey reads start at the count-from line (sinceReset drops what came before anyway),
   // so the minute's read stays small as the log grows. The account links and first sources stay whole: a first touch
   // and a shared browser can be older than the line.
@@ -170,6 +175,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
   const users: WireUser[] = [];
   const idx = new Map<string, number>();
   for (const r of userRows) {
+    if (pace.due()) await pace.rest();
     const created = Number(r.created);
     const first = r.first_act == null ? created : Number(r.first_act);
     // A new account is made moments before its first Stu step; an older
@@ -280,6 +286,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
   for (const s of STEPS) truthOn[s.key] = s.key === "signed_up" || !!truth[s.key];
   for (const [key, text] of Object.entries(truth)) {
     for (const r of await q(text!)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i < 0 || r.at == null) continue;
       const at = Number(r.at);
@@ -296,6 +303,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
     if (autopayOn) parts.push(`SELECT g.user_id, g.created_at FROM ${charges(true)}`);
     if (parts.length)
       for (const r of await q(`SELECT user_id, ${ms("min(at)")} AS at FROM (${parts.join(" UNION ALL ")}) x GROUP BY 1`)) {
+        if (pace.due()) await pace.rest();
         const i = U(r.user_id);
         if (i >= 0) users[i].testPaid = Number(r.at);
       }
@@ -327,6 +335,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
        WHERE user_id IS NOT NULL AND step = ANY(${lit(userNames)}) AND ${since}
          AND coalesce(props->>'test', '') NOT IN ('true', '1') AND coalesce(props->>'dry_run', '') NOT IN ('true', '1')
        GROUP BY 1, 2`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       const key = JOURNEY_NAME_TO_STEP[r.step];
       if (i < 0 || !key) continue;
@@ -338,6 +347,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT step, user_id, ${day("at")} AS day, count(*)::int AS n FROM ${J}
        WHERE user_id IS NOT NULL AND step = ANY(${lit(Object.keys(actKinds))}) AND ${since}
        GROUP BY 1, 2, 3 LIMIT 500000`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i >= 0) act.push([actKinds[r.step], i, r.day, Number(r.n), 0]);
     }
@@ -350,6 +360,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT user_id, step, ${day("at")} AS day, left(coalesce(props->>'feature', props->>'via', ''), 30) AS feature, count(*)::int AS n FROM ${J}
        WHERE user_id IS NOT NULL AND step = ANY(${lit(ACTIVITY_EVENTS)}) AND ${since}
        GROUP BY 1, 2, 3, 4 LIMIT 500000`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i >= 0) act.push([r.step === "active_day" ? (r.feature ? `active_day:${r.feature}` : "active_day") : `f:${r.feature || "other"}`, i, r.day, Number(r.n), 0]);
     }
@@ -357,6 +368,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT user_id, ${ms("at")} AS at, coalesce(props->>'reason', props->>'error', '') AS reason FROM ${J}
        WHERE user_id IS NOT NULL AND step = ANY(${lit(EXTRA_EVENTS.call_failed)}) AND ${since}
        ORDER BY at DESC LIMIT 50000`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i >= 0) fails.push([i, Number(r.at), String(r.reason || "unknown").slice(0, 60)]);
     }
@@ -374,6 +386,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT visitor_id, step, ${day("at")} AS day, ${ms("min(at)")} AS at FROM ${J}
        WHERE visitor_id IS NOT NULL AND step = ANY(${lit([...anonNames, "page_view"])}) AND ${since}${serverHitsAfter}
        GROUP BY 1, 2, 3 LIMIT 300000`)) {
+      if (pace.due()) await pace.rest();
       const key = r.step === "page_view" ? "visited_home" : JOURNEY_NAME_TO_STEP[r.step];
       if (!key) continue;
       let v = vmap.get(r.visitor_id);
@@ -387,6 +400,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT DISTINCT ON (visitor_id) visitor_id, source FROM ${J}
        WHERE visitor_id IS NOT NULL AND source IS NOT NULL AND source <> '{}'::jsonb
        ORDER BY visitor_id, at LIMIT 300000`)) {
+      if (pace.due()) await pace.rest();
       const v = vmap.get(r.visitor_id);
       if (!v) continue;
       v.ch = channelOfTouch(r.source);
@@ -400,6 +414,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT DISTINCT ON (visitor_id) visitor_id, left(props->>'device', 20) AS device, left(props->>'inapp', 20) AS inapp FROM ${J}
        WHERE visitor_id IS NOT NULL AND props ? 'device' AND ${since}
        ORDER BY visitor_id, at LIMIT 300000`)) {
+      if (pace.due()) await pace.rest();
       deviceOf.set(r.visitor_id, { device: r.device || null, inapp: r.inapp || null });
       const v = vmap.get(r.visitor_id);
       if (!v) continue;
@@ -410,6 +425,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
     if (src && hasCol("career_user_source", "visitor_id")) links.push(`SELECT visitor_id, user_id FROM ${T("career_user_source")} WHERE visitor_id IS NOT NULL AND user_id IS NOT NULL`);
     const browsers = new Map<string, number[]>();
     for (const r of await q(`${links.join(" UNION ")} LIMIT 300000`)) {
+      if (pace.due()) await pace.rest();
       const v = vmap.get(r.visitor_id);
       const i = U(r.user_id);
       if (v && i >= 0) v.u = i;
@@ -423,18 +439,23 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT DISTINCT ON (user_id) user_id, left(props->>'device', 20) AS device, left(props->>'inapp', 20) AS inapp FROM ${J}
        WHERE user_id IS NOT NULL AND props ? 'device' AND ${since}
        ORDER BY user_id, at LIMIT 100000`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i < 0 || !r.device) continue;
       users[i].device = r.device;
       users[i].inapp = r.inapp || users[i].inapp || null;
     }
-    visitors.push(...vmap.values());
+    // WARM (17 Dec 2026): one at a time. Spreading every visitor into one push call throws "Maximum call stack size
+    // exceeded" past about 120,000 visitors, which would fail every build from that day on.
+    for (const v of vmap.values()) visitors.push(v);
+    await pace.rest();
 
     for (const r of await q(`
       SELECT coalesce(env, '(none)') AS env, step, count(*)::int AS events, count(DISTINCT user_id)::int AS users,
              count(DISTINCT visitor_id)::int AS visitors, ${ms("min(at)")} AS first, ${ms("max(at)")} AS last,
              ${ms("min(at) FILTER (WHERE coalesce(props->>'backfill', '') NOT IN ('true', '1'))")} AS first_live
         FROM ${J} WHERE ${since} GROUP BY 1, 2`)) {
+      if (pace.due()) await pace.rest();
       const row = journeySteps.find((x) => x.step === r.step);
       if (row) {
         row.events += r.events;
@@ -462,6 +483,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
   if (src) {
     const firstCol = hasCol("career_user_source", "first_touch") ? "first_touch" : "NULL::jsonb";
     for (const r of await q(`SELECT user_id, ${firstCol} AS first_touch FROM ${T("career_user_source")} WHERE user_id IS NOT NULL`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i >= 0 && r.first_touch) touchByUser.set(i, r.first_touch);
     }
@@ -472,11 +494,13 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       SELECT DISTINCT ON (user_id) user_id, source FROM ${J}
        WHERE user_id IS NOT NULL AND source IS NOT NULL AND source <> '{}'::jsonb
        ORDER BY user_id, at LIMIT 100000`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i >= 0 && !touchByUser.has(i)) touchByUser.set(i, r.source);
     }
   }
   for (const [i, raw] of touchByUser) {
+    if (pace.due()) await pace.rest();
     users[i].touch = touchOf(raw);
     users[i].ch = channelOfTouch(raw);
   }
@@ -494,6 +518,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
              (jsonb_typeof(c.timeline) = 'array' AND c.timeline @> '[["dropped"]]'::jsonb) AS dropped,
              (c.resume IS NOT NULL) AS resume
         FROM ${T("career_voice_calls")} c ORDER BY c.created_at DESC LIMIT 100000`)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i < 0) continue;
       calls.push([
@@ -550,6 +575,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
     perDay.push(["pay_test", `SELECT user_id, ${day("created_at")} AS day, count(*)::int AS n, 0 AS amt FROM ${T("career_outreach_credits")} WHERE reason = 'test_purchase' GROUP BY 1, 2`]);
   for (const [kind, text] of perDay) {
     for (const r of await q(text)) {
+      if (pace.due()) await pace.rest();
       const i = U(r.user_id);
       if (i >= 0 && r.day) act.push([kind, i, String(r.day), Number(r.n) || 0, Number(r.amt) || 0]);
     }
@@ -567,6 +593,7 @@ async function load(q: Q, from: number, fx: FxRates): Promise<StuData> {
       parts.push(`SELECT g.user_id, ${day("g.created_at")} AS day, upper(s.currency) AS cur, (s.amount_paise)::float8 AS minor, ${subInr("s.amount_paise")}::float8 AS inr FROM ${charges(false)} AND ${notInr("s.currency")} LIMIT 20000`);
     for (const text of parts) {
       for (const r of await q(text)) {
+        if (pace.due()) await pace.rest();
         const i = U(r.user_id);
         if (i >= 0 && r.day && r.cur) payFx.push([i, String(r.day), String(r.cur), Number(r.minor) || 0, Number(r.inr) || 0]);
       }
@@ -617,17 +644,68 @@ async function readOnly<T>(fn: (q: Q) => Promise<T>): Promise<T> {
  * fresh (the pages' Refresh): read now.
  */
 const cache = swrCache<StuData>({
-  // DB-SOURCE (15 Dec 2026): 10 minutes, not 1 (cache-policy.ts): a rebuild starts only when a page is read and the copy is old.
-  freshMs: STU_FRESH_MS, bucketMs: STU_FRESH_MS, maxStaleMs: STU_MAX_STALE_MS, max: 1,
+  // DB-SOURCE (15 Dec 2026): 10 minutes, not 1 (cache-policy.ts). WARM (17 Dec 2026): Refresh gets the copy in hand and
+  // the rebuild runs in the background (forceInBackground), so there is never more than one build at a time.
+  freshMs: STU_FRESH_MS, bucketMs: STU_FRESH_MS, maxStaleMs: STU_MAX_STALE_MS, max: 1, forceInBackground: true,
   onError: (_k, err) => console.error("[stuData] background rebuild failed, serving the last copy", err),
 });
 
-export function stuData(fresh = false): Promise<StuData> {
-  return cache.get("all", () => {
-    const from = countFrom(process.env.STU_COUNT_FROM);
-    return inrRates().then((fx) => readOnly((q) => load(q, from, fx))).then((d) => sinceReset(d, from));
-  }, fresh);
+/** One build: the queries (resting between rows, see load), then the reset line in steps with a rest between them. */
+async function build(): Promise<StuData> {
+  const t0 = Date.now();
+  const from = countFrom(process.env.STU_COUNT_FROM);
+  const pace = pacer();
+  const fx = await inrRates();
+  const raw = await readOnly((q) => load(q, from, fx, pace));
+  const read = Date.now() - t0;
+  await ownTurn();
+  const steps = sinceResetSteps(raw, from);
+  let d: StuData;
+  for (;;) {
+    const r = steps.next();
+    if (r.done) {
+      d = r.value;
+      break;
+    }
+    await pace.rest();
+  }
+  console.log(`[stuData] built in ${Date.now() - t0} ms (queries and rows ${read} ms, rested ${pace.rests()} times): ${d.users.length} people, ${d.visitors.length} visitors, ${d.act.length} activity rows`);
+  return d;
 }
+
+/**
+ * WARM (17 Dec 2026): `fresh` (the pages' Refresh) no longer waits for the database when a copy exists: it gets that
+ * copy and one rebuild starts in the background. Only a server with no copy yet (its first seconds) waits.
+ */
+export function stuData(fresh = false): Promise<StuData> {
+  return cache.get("all", build, fresh);
+}
+
+/** When the copy in hand was built and whether a newer one is being built: the pages ask this after a Refresh. */
+export function stuStatus(): { generatedAt: string | null; building: boolean } {
+  return { generatedAt: cache.peek("all")?.generatedAt ?? null, building: cache.state("all").building };
+}
+
+/**
+ * WARM (17 Dec 2026): the server keeps the dataset warm itself (cache-policy.ts): a first build a few seconds after it
+ * starts, then a look every 5 minutes that rebuilds only when the copy has left its 10 minute bucket. One loop a
+ * process (kept on globalThis, so a dev reload replaces it); the timers are unref'd.
+ */
+const warmKey = Symbol.for("studojo.admin.stuWarm");
+function startWarm(): void {
+  const g = globalThis as { [warmKey]?: WarmLoop };
+  g[warmKey]?.stop();
+  if (process.env.STU_WARM === "0") return;
+  g[warmKey] = warmLoop({
+    run: () => cache.warm("all", build),
+    firstMs: STU_WARM_FIRST_MS, everyMs: STU_WARM_EVERY_MS, retryMs: STU_WARM_RETRY_MS,
+    onDone: (ms, built) => {
+      if (built) console.log(`[stuData] warm build done in ${ms} ms`);
+    },
+    onError: (err) => console.error("[stuData] warm build failed, the last copy stays", err),
+  });
+}
+startWarm();
 
 /** One person's raw journey log (their visitor ids included), oldest first, and their source row, for the Journeys timeline. */
 export async function userTimeline(userId: string) {
