@@ -7,6 +7,12 @@
 // younger than `maxStaleMs` is served at once and one rebuild starts in the background; older than that, or never
 // built, waits for a build. A failed background rebuild keeps the old copy. `force` (the pages' Refresh) waits for a
 // new build, sharing one started in the last `joinMs`. At most `max` keys; the least recently used goes first.
+//
+// WARM (17 Dec 2026): with `forceInBackground` a forced read never waits while a copy exists: it gets the copy at once
+// and one rebuild starts in the background (none if one is already running, so never two builds at once); it waits
+// only when nothing was built yet, and then it joins a build already running. `warm` is the timer's read: nothing when
+// the copy is fresh, otherwise it joins or starts the one rebuild and resolves when that is done. `peek` and `state`
+// say what is held without touching it.
 // No imports, so `node --test scripts/swr-cache.test.mjs` reads it as is.
 
 export interface SwrOptions {
@@ -20,6 +26,8 @@ export interface SwrOptions {
   bucketMs?: number;
   /** a forced read shares a build started within this many ms (default 5000) */
   joinMs?: number;
+  /** a forced read gets the copy in hand at once and the rebuild runs in the background; it waits only with no copy */
+  forceInBackground?: boolean;
   /** the clock, for tests */
   now?: () => number;
   /** told about a failed background rebuild (the old copy stays) */
@@ -36,8 +44,25 @@ interface Entry<T> {
   buildStarted?: number;
 }
 
+export interface SwrState {
+  /** a copy is held */
+  has: boolean;
+  /** when the held copy's build started, epoch ms; null with no copy */
+  at: number | null;
+  /** a build is running now */
+  building: boolean;
+}
+
 export interface SwrCache<T> {
   get(key: string, build: () => Promise<T>, force?: boolean): Promise<T>;
+  /**
+   * Keeps the copy warm: resolves false at once when it is fresh; otherwise joins the rebuild already running or
+   * starts one, and resolves true when it is done (rejects when it failed; the old copy stays).
+   */
+  warm(key: string, build: () => Promise<T>): Promise<boolean>;
+  /** the copy held now, without starting anything or counting as a use */
+  peek(key: string): T | undefined;
+  state(key: string): SwrState;
   /** keys held now, oldest use first */
   keys(): string[];
   clear(): void;
@@ -93,6 +118,11 @@ export function swrCache<T>(o: SwrOptions): SwrCache<T> {
       if (!e) e = { at: 0, has: false };
       touch(key, e);
       if (force) {
+        if (o.forceInBackground) {
+          if (!e.has) return e.building ?? start(key, e, build);
+          if (!e.building) start(key, e, build).catch((err) => o.onError?.(key, err));
+          return Promise.resolve(e.value as T);
+        }
         if (e.building && e.buildStarted != null && t - e.buildStarted < joinMs) return e.building;
         return start(key, e, build);
       }
@@ -105,6 +135,22 @@ export function swrCache<T>(o: SwrOptions): SwrCache<T> {
         return Promise.resolve(e.value as T);
       }
       return e.building ?? start(key, e, build);
+    },
+    warm(key, build) {
+      const t = now();
+      let e = map.get(key);
+      if (!e) e = { at: 0, has: false };
+      touch(key, e);
+      if (e.has && isFresh(e, t)) return Promise.resolve(false);
+      return (e.building ?? start(key, e, build)).then(() => true);
+    },
+    peek: (key) => {
+      const e = map.get(key);
+      return e?.has ? e.value : undefined;
+    },
+    state: (key) => {
+      const e = map.get(key);
+      return { has: !!e?.has, at: e?.has ? e.at : null, building: !!e?.building };
     },
     keys: () => [...map.keys()],
     clear: () => map.clear(),

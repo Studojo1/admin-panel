@@ -123,3 +123,110 @@ test("bucketMs: fresh only within the same clock minute, so two servers turn ove
   assert.equal(await r.cache.get("k", r.build("v2")), "v1", "next minute: stale, served at once");
   assert.equal(r.builds(), 2);
 });
+
+// WARM (17 Dec 2026): Refresh never waits while a copy exists, the timer's read, and never two builds at once.
+test("forceInBackground: a forced read with a copy gets it at once and one rebuild runs in the background", async () => {
+  const r = rig({ forceInBackground: true });
+  const p = r.cache.get("k", r.build("v1"));
+  r.release();
+  await p;
+  r.clock.add(1_000); // still fresh: only the force asks for a rebuild
+  const a = r.cache.get("k", r.build("v2"), true);
+  assert.equal(await a, "v1", "the copy in hand, at once");
+  assert.equal(r.builds(), 2, "one rebuild started");
+  assert.equal(r.cache.state("k").building, true);
+  // more Refreshes while it runs: the same copy, no second build (also past joinMs, 5 s)
+  r.clock.add(20_000);
+  assert.equal(await r.cache.get("k", r.build("v3"), true), "v1");
+  assert.equal(r.builds(), 2, "never two builds at once");
+  r.release();
+  await tick();
+  assert.equal(r.cache.state("k").building, false);
+  assert.equal(await r.cache.get("k", r.build("x")), "v2", "the next read gets the new copy");
+  assert.equal(r.builds(), 2);
+});
+
+test("forceInBackground: with no copy yet a forced read waits, and joins the build already running", async () => {
+  const r = rig({ forceInBackground: true });
+  const first = r.cache.get("k", r.build("v1"));
+  r.clock.add(60_000); // long past joinMs: still one build
+  const forced = r.cache.get("k", r.build("other"), true);
+  assert.equal(r.builds(), 1, "the Refresh joined the first build");
+  r.release();
+  assert.equal(await first, "v1");
+  assert.equal(await forced, "v1");
+});
+
+test("forceInBackground: a failed background rebuild keeps the copy and is reported", async () => {
+  const errors = [];
+  const r = rig({ forceInBackground: true, onError: (k, e) => errors.push([k, e.message]) });
+  const p = r.cache.get("k", r.build("v1"));
+  r.release();
+  await p;
+  assert.equal(await r.cache.get("k", r.build("v2"), true), "v1");
+  r.fail();
+  await tick();
+  assert.deepEqual(errors, [["k", "db down"]]);
+  assert.equal(await r.cache.get("k", r.build("x")), "v1", "the old copy stays");
+});
+
+test("without forceInBackground a forced read still waits for a new build (the other caches)", async () => {
+  const r = rig();
+  const p = r.cache.get("k", r.build("v1"));
+  r.release();
+  await p;
+  const forced = r.cache.get("k", r.build("v2"), true);
+  r.release();
+  assert.equal(await forced, "v2");
+});
+
+test("warm: nothing while the copy is fresh; otherwise one rebuild, joined by whoever else asks", async () => {
+  const r = rig();
+  // nothing built yet: warm builds, and a page read meanwhile shares that build
+  const w = r.cache.warm("k", r.build("v1"));
+  const page = r.cache.get("k", r.build("other"));
+  assert.equal(r.builds(), 1);
+  r.release();
+  assert.equal(await w, true, "it built");
+  assert.equal(await page, "v1");
+  // fresh: warm does nothing
+  r.clock.add(30_000);
+  assert.equal(await r.cache.warm("k", r.build("x")), false);
+  assert.equal(r.builds(), 1);
+  // stale: warm rebuilds; a second warm and a page read meanwhile start nothing more, and the page is served at once
+  r.clock.add(60_000);
+  const w2 = r.cache.warm("k", r.build("v2"));
+  const w3 = r.cache.warm("k", r.build("v3"));
+  assert.equal(await r.cache.get("k", r.build("v4")), "v1");
+  assert.equal(r.builds(), 2, "one rebuild for all three");
+  r.release();
+  assert.equal(await w2, true);
+  assert.equal(await w3, true);
+  assert.equal(await r.cache.get("k", r.build("x")), "v2");
+});
+
+test("warm: a failed rebuild rejects (the loop retries) and the old copy stays", async () => {
+  const r = rig();
+  const p = r.cache.get("k", r.build("v1"));
+  r.release();
+  await p;
+  r.clock.add(90_000);
+  const w = r.cache.warm("k", r.build("v2"));
+  r.fail();
+  await assert.rejects(w, /db down/);
+  assert.equal(await r.cache.get("k", r.build("v3")), "v1", "still served");
+});
+
+test("peek and state: what is held, without starting a build or counting as a use", async () => {
+  const r = rig();
+  assert.equal(r.cache.peek("k"), undefined);
+  assert.deepEqual(r.cache.state("k"), { has: false, at: null, building: false });
+  assert.equal(r.builds(), 0);
+  assert.deepEqual(r.cache.keys(), [], "asking does not make a key");
+  const p = r.cache.get("k", r.build("v1"));
+  assert.deepEqual(r.cache.state("k"), { has: false, at: null, building: true });
+  r.release();
+  await p;
+  assert.equal(r.cache.peek("k"), "v1");
+  assert.deepEqual(r.cache.state("k"), { has: true, at: 1_000_000, building: false });
+});
