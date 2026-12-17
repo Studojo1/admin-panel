@@ -69,6 +69,12 @@ jobs:
       # FX_USD_INR fallback); a single payment as paid with the rupees beside it.
       - run: node --test scripts/fx.test.mjs
       - run: node --test scripts/b2b-hiring-model.test.mjs
+      # DAU-GROWTH (17 Dec 2026): the Overview's average DAU growth card: whole days only, day, 3-day and week buckets
+      # anchored on the last day, the change from the bucket before and the mean of the changes.
+      - run: node --test scripts/dau-growth.test.mjs
+      # REFERRALS (17 Dec 2026): /referrals: what each funnel step counts, an owner opening their own link, team
+      # accounts left out, what was given, the day, place and inviter tables.
+      - run: node --test scripts/referrals-model.test.mjs
       # Deploy workflows never write a secret into a Deployment as a literal
       # env value (audit ST-N07).
       - run: bash scripts/ci/check_no_literal_secrets.sh

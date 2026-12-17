@@ -6,12 +6,13 @@
 // and the median time between the funnel bars it shows.
 import {
   type BasisBar, type Cell, type Filters, type StuData, type WireUser, ANON_STEPS, DAILY_METRICS, FEATURES, FEATURE_LABELS, activity, activitySource, fmtInr, istDay, NON_DESK, STEP_BY_KEY, USER_STEPS,
-  addDays, arriveCells, cellOf, cohortOf, compareBasis, compareText, dataNow, dayRange, dropoffs, funnel, funnelBasis, liveDays, median, paidLive, pct, ratios, retention, signupSourceText, sources, stepAt, scopeUsers,
+  addDays, arriveCells, cellOf, cohortOf, compareBasis, compareText, dataNow, dayRange, dropoffs, funnel, funnelBasis, liveDays, median, mergeMoney, moneyParts, paidLive, pct, ratios, retention, signupSourceText, sources, stepAt, scopeUsers,
 } from "./model";
+import { type DauGrowthBody, dauGrowthBody } from "./dau-growth";
 
 export { funnelBasis } from "./model";
 
-export const OV_SECTIONS = ["insights", "usage", "power", "kpis", "funnel", "trends", "sources", "calls", "dropoffs", "engagement", "feed", "alerts", "actives"] as const;
+export const OV_SECTIONS = ["insights", "usage", "power", "kpis", "funnel", "trends", "sources", "calls", "dropoffs", "engagement", "feed", "alerts", "actives", "dau_growth"] as const;
 export type OvSection = (typeof OV_SECTIONS)[number];
 
 /** A person as the drill-down list shows them. */
@@ -245,7 +246,8 @@ export function earlierPayers(d: StuData, f: Filters, refs: Refs): { cell: Cell;
   const cohort = new Set(cohortOf(d, f));
   const rev = new Map<number, number>();
   for (const [k, u, day, , amt] of d.act) if (k === "pay" && scope.has(u) && days.has(day) && !cohort.has(u)) rev.set(u, (rev.get(u) ?? 0) + amt);
-  return { cell: refs.cell(cellOf([...rev.keys()])), revenue: [...rev.values()].reduce((a, b) => a + b, 0) };
+  // REV-DRILL (17 Dec 2026): what each of them paid in the range rides with the cell, for the list behind the number.
+  return { cell: refs.cell({ ...cellOf([...rev.keys()]), ...moneyParts(d, rev, (day) => days.has(day)) }), revenue: [...rev.values()].reduce((a, b) => a + b, 0) };
 }
 
 // ----------------------------------------------------------------------- trends
@@ -319,7 +321,7 @@ export function overviewSources(d: StuData, f: Filters, refs: Refs, channelName:
         const users = rest.flatMap((r) => pick(r).users);
         return cellOf(users, sumV ? rest.reduce((a, r) => a + pick(r).v, 0) : undefined);
       };
-      top.push({ key: "Other", signups: merge((r) => r.signups), onboarded: merge((r) => r.onboarded), paid: merge((r) => r.paid), revenue: merge((r) => r.revenue, true), other: rest.length });
+      top.push({ key: "Other", signups: merge((r) => r.signups), onboarded: merge((r) => r.onboarded), paid: merge((r) => r.paid), revenue: { ...merge((r) => r.revenue, true), ...mergeMoney(rest.map((r) => r.revenue)) }, other: rest.length });
     }
     for (const r of top) for (const c of [r.signups, r.onboarded, r.paid, r.revenue]) refs.cell(c);
     return { rows: top, total: s.cohort.length };
@@ -547,6 +549,24 @@ export function usage(d: StuData, f: Filters, refs: Refs) {
     repeaters: refs.cell(cellOf(repeaters)), oneTime: refs.cell(cellOf(oneTime)), features,
     source: activitySource(d), beacons: activity(d).beacons,
   };
+}
+
+// ------------------------------------------------------------- average DAU growth
+
+/**
+ * DAU-GROWTH (17 Dec 2026, the owner: "average DAU growth ... per day, per 3 days, per week"): the Overview card under
+ * the funnel and Top sources. The daily counts are the same people usage() counts as DAU (activity(), people in
+ * scope); dau-growth.ts buckets them. `today` is the IST day now (the day that is not over yet).
+ */
+export function dauGrowth(d: StuData, f: Filters, today: string): DauGrowthBody {
+  const scope = new Set(scopeUsers(d, f));
+  const perDay = new Map<string, number>();
+  for (const ds of activeDays(d, scope).values()) for (const day of ds) perDay.set(day, (perDay.get(day) ?? 0) + 1);
+  return dauGrowthBody({
+    start: f.start, end: f.end, today,
+    countFromDay: d.countFrom != null ? istDay(d.countFrom) : null,
+    dau: (day) => perDay.get(day) ?? 0,
+  });
 }
 
 // ------------------------------------------------------------------ power users

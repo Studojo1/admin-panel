@@ -153,6 +153,13 @@ export interface WireVisitor {
 /** [kind, user index, IST day, count, amount in paise] */
 export type Act = [string, number, string, number, number];
 
+/**
+ * REV-DRILL (17 Dec 2026): a real payment in another currency, as it was paid:
+ * [user index, IST day, currency, minor units less refunds, the same in rupee paise]. The rupees are already in the
+ * "pay" rows of `act`; this only says which part of them was paid in dollars, so a person's amount can show it.
+ */
+export type PayFx = [number, string, string, number, number];
+
 /** [user index, mode, status, error, created ms, started ms, ended ms, duration s, dropped, resume, completed] */
 export type WireCall = [number, string, string, string | null, number, number | null, number | null, number | null, 0 | 1, 0 | 1, 0 | 1];
 
@@ -200,6 +207,8 @@ export interface StuData {
   testUsers: string[];
   /** FX-INR (3 Dec 2026): the rate other currencies counted at (rupees a dollar), its ECB day and where it came from */
   fx?: { usdInr: number; date: string | null; source: string };
+  /** REV-DRILL (17 Dec 2026): real payments that were not in rupees, as paid */
+  payFx?: PayFx[];
 }
 
 // --------------------------------------------------------------------- time
@@ -356,6 +365,13 @@ export interface Cell {
   old?: boolean;
   /** ADMIN-FIX (5 Nov 2026): the range starts before visitors were tracked; the count is page_view from this time, epoch ms */
   trackedFrom?: number;
+  /**
+   * REV-DRILL (17 Dec 2026, the owner: "when I click revenue right now, I just see the person and channel ... add the
+   * amount value near it"): a money cell's rupee paise by person index, what each person behind `v` paid. They add up to `v`.
+   */
+  amounts?: Record<number, number>;
+  /** REV-DRILL: of a person's amount, the parts paid in another currency, as paid: person index -> [currency, minor units, rupee paise][] */
+  paidAs?: Record<number, [string, number, number][]>;
 }
 
 const uniq = (xs: number[]) => [...new Set(xs)];
@@ -565,13 +581,48 @@ function firstStepCell(d: StuData, key: string, days: Set<string>, scope: Set<nu
 function actCell(d: StuData, kinds: string[], days: Set<string>, scope: Set<number>, how: "sum" | "users" | "amount", na = false): Cell {
   const users: number[] = [];
   let sum = 0;
+  // REV-DRILL (17 Dec 2026): a money cell also says what each person paid on these days.
+  const per = how === "amount" ? new Map<number, number>() : null;
   for (const [k, u, day, n, amt] of d.act) {
     if (!kinds.includes(k) || !scope.has(u) || !days.has(day)) continue;
     users.push(u);
     sum += how === "amount" ? amt : n;
+    per?.set(u, (per.get(u) ?? 0) + amt);
   }
   const c = cellOf(users, how === "users" ? undefined : sum);
-  return { ...c, na };
+  return { ...c, na, ...(per ? moneyParts(d, per, (day) => days.has(day)) : {}) };
+}
+
+/**
+ * REV-DRILL (17 Dec 2026): the per-person part of a money cell. `per` is rupee paise by person index (real payments);
+ * `onDay` says which IST days the cell covers, so a payment in another currency on one of them is shown as paid.
+ */
+export function moneyParts(d: StuData, per: Map<number, number>, onDay: (day: string) => boolean = () => true): Pick<Cell, "amounts" | "paidAs"> {
+  const amounts: Record<number, number> = {};
+  for (const [u, v] of per) amounts[u] = v;
+  const paidAs: Record<number, [string, number, number][]> = {};
+  for (const [u, day, cur, minor, inr] of d.payFx ?? []) {
+    if (!per.has(u) || !onDay(day)) continue;
+    const list = (paidAs[u] ??= []);
+    const same = list.find((x) => x[0] === cur);
+    if (same) {
+      same[1] += minor;
+      same[2] += inr;
+    } else list.push([cur, minor, inr]);
+  }
+  return Object.keys(paidAs).length ? { amounts, paidAs } : { amounts };
+}
+
+/** REV-DRILL: the per-person parts of several money cells as one (the cells hold different people). */
+export function mergeMoney(cells: Cell[]): Pick<Cell, "amounts" | "paidAs"> {
+  if (!cells.some((c) => c.amounts)) return {};
+  const amounts: Record<number, number> = {};
+  const paidAs: Record<number, [string, number, number][]> = {};
+  for (const c of cells) {
+    for (const [u, v] of Object.entries(c.amounts ?? {})) amounts[Number(u)] = (amounts[Number(u)] ?? 0) + v;
+    for (const [u, parts] of Object.entries(c.paidAs ?? {})) paidAs[Number(u)] = [...(paidAs[Number(u)] ?? []), ...parts];
+  }
+  return Object.keys(paidAs).length ? { amounts, paidAs } : { amounts };
 }
 
 /** REAL-VISITORS: this log has no page_view at all, so every visitor count is the old one (visited_home, crawlers included). */
@@ -1115,7 +1166,9 @@ export function sources(d: StuData, f: Filters, by: string) {
     const steps = Object.fromEntries(SOURCE_STEPS.map((s) => [s, cellOf(us.filter((i) => stepAt(d, d.users[i], s) != null))]));
     const testPaid = cellOf(us.filter((i) => d.users[i].testPaid != null));
     const revenue = us.reduce((a, i) => a + (rev.get(i) ?? 0), 0);
-    return { key, users: us, steps, testPaid, revenue: cellOf(us.filter((i) => rev.has(i)), revenue) };
+    const payers = us.filter((i) => rev.has(i));
+    // REV-DRILL (17 Dec 2026): each payer's amount rides with the cell, for the list behind the number.
+    return { key, users: us, steps, testPaid, revenue: { ...cellOf(payers, revenue), ...moneyParts(d, new Map(payers.map((i) => [i, rev.get(i)!]))) } };
   }).sort((a, b) => b.users.length - a.users.length);
   // Visitors per channel (by the visitor's first touch).
   const vis = new Map<string, string[]>();
@@ -1274,6 +1327,7 @@ export function sinceReset(d: StuData, from: number): StuData {
     act: act.map((a): Act => [a[0], re(a[1]), a[2], a[3], a[4]]),
     calls: calls.map((c): WireCall => [re(c[0]), c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]]),
     fails: fails.map((f): WireFail => [re(f[0]), f[1], f[2]]),
+    ...(d.payFx ? { payFx: d.payFx.filter((p) => p[1] >= fromDay).map((p): PayFx => [re(p[0]), p[1], p[2], p[3], p[4]]) } : {}),
   };
 }
 
@@ -1282,6 +1336,20 @@ export function sinceReset(d: StuData, from: number): StuData {
 export const fmtN = (n: number): string => Math.round(n).toLocaleString("en-IN");
 export const fmtInr = (paise: number): string => `₹${Math.round(paise / 100).toLocaleString("en-IN")}`;
 export const fmtPct = (p: number | null): string => (p == null ? "n/a" : `${p}%`);
+const MONEY_SYMBOL: Record<string, string> = { USD: "$", EUR: "€", GBP: "£" };
+/** "$28.99", "AED 10.00": an amount in minor units of a currency that is not the rupee, as it was paid. */
+export const fmtMinor = (minor: number, currency: string): string => `${MONEY_SYMBOL[currency] ?? `${currency} `}${(minor / 100).toFixed(2)}`;
+/**
+ * REV-DRILL (17 Dec 2026): one person's amount in a money cell's list. Rupees as the totals show them; a payment in
+ * another currency as it was paid with the rupees beside it, the way a single payment reads elsewhere (app/lib/fx.ts
+ * fmtPayment): "$28.99 (≈ ₹2,696)". Part in rupees and part not: "₹2,995 (incl. $28.99)".
+ */
+export function fmtPersonAmount(paise: number, paidAs?: [string, number, number][]): string {
+  if (!paidAs?.length) return fmtInr(paise);
+  const foreign = paidAs.map(([cur, minor]) => fmtMinor(minor, cur)).join(" + ");
+  const foreignInr = paidAs.reduce((a, x) => a + x[2], 0);
+  return Math.abs(paise - foreignInr) < 100 ? `${foreign} (≈ ${fmtInr(paise)})` : `${fmtInr(paise)} (incl. ${foreign})`;
+}
 export function fmtDur(ms: number | null): string {
   if (ms == null) return "";
   const s = Math.round(ms / 1000);
