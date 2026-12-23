@@ -14,7 +14,7 @@ import { internalReason, stuData, testUsers } from "~/lib/stu/data.server";
 import { activity } from "~/lib/stu/model";
 import {
   type CustomersEnvelope, type PickStatus, type Signals, type WireCustomer, type WireDetail, type WirePick,
-  OPEN_PICK, activeDays, cleanLink, istDay, isPickStatus, scoreOf, toneCounts, toneOf,
+  OPEN_PICK, activeDays, cleanLink, istDay, isPickStatus, scoreOf, sendingView, toneCounts, toneOf,
 } from "./model";
 
 const TTL_MS = 3 * 60_000;
@@ -316,7 +316,46 @@ export async function customerDetail(id: string): Promise<WireDetail | null> {
        WHERE s.user_id = ${id} AND NOT coalesce(s.is_test, false) AND NOT coalesce(s.dry_run, false)
        ORDER BY coalesce(s.replied_at, s.started_at, s.created_at) DESC LIMIT 80`);
     const said = await q(SAID(sql`user_id = ${id}`, 120));
-    return { p, cand, calls, plan, grants, orders, counts, top, outreach, said };
+    // SENDING (22 Dec 2026): their stu campaign, its inbox (never the secret), spendable credits (Stu's SPENDABLE_SQL),
+    // steps sent per IST day, failed steps, and what goes next: started steps due, then first emails waiting on a slot.
+    const campaign = (await q(sql`
+      SELECT status, pause_reason, autopick, mailbox_id FROM career_agent.career_campaigns
+       WHERE user_id = ${id} AND kind = 'stu' ORDER BY updated_at DESC NULLS LAST LIMIT 1`))[0] ?? null;
+    const inbox = (await q(sql`
+      SELECT email, failed_at, left(coalesce(last_error, ''), 200) AS last_error, read_ok, left(coalesce(read_error, ''), 200) AS read_error,
+             left(coalesce(replies_error, ''), 200) AS replies_error, (extract(epoch FROM replies_checked_at) * 1000)::float8 AS checked, first_per_day
+        FROM career_agent.career_mail_accounts
+       WHERE user_id = ${id} AND NOT coalesce(test, false)
+       ORDER BY (id = ${campaign?.mailbox_id ?? null}) DESC NULLS LAST, is_default DESC, verified_at DESC NULLS LAST, id LIMIT 1`))[0] ?? null;
+    const credits = (await q(sql`
+      SELECT (coalesce((SELECT sum(delta) FROM career_agent.career_outreach_credits WHERE user_id = ${id}), 0)
+            - (SELECT count(*) FROM career_agent.career_outreach WHERE user_id = ${id} AND find_unpaid_at IS NOT NULL))::int AS n`))[0]?.n ?? null;
+    const sentDays = await q(sql`
+      SELECT to_char((st.sent_at AT TIME ZONE 'Asia/Kolkata')::date, 'YYYY-MM-DD') AS day,
+             count(*) FILTER (WHERE st.position = 0)::int AS first, count(*) FILTER (WHERE st.position > 0)::int AS follow
+        FROM career_agent.career_sequence_steps st JOIN career_agent.career_sequences s ON s.id = st.sequence_id
+       WHERE s.user_id = ${id} AND NOT coalesce(s.is_test, false) AND NOT coalesce(s.dry_run, false) AND st.status = 'sent' AND st.sent_at IS NOT NULL
+       GROUP BY 1 ORDER BY 1 DESC LIMIT 90`);
+    const failed = (await q(sql`
+      SELECT count(*)::int AS n FROM career_agent.career_sequence_steps st JOIN career_agent.career_sequences s ON s.id = st.sequence_id
+       WHERE s.user_id = ${id} AND NOT coalesce(s.is_test, false) AND NOT coalesce(s.dry_run, false) AND st.status = 'failed'`))[0]?.n ?? 0;
+    const due = await q(sql`
+      SELECT (extract(epoch FROM st.due_at) * 1000)::float8 AS at, st.position AS step, coalesce(j.company, '') AS company,
+             trim(coalesce(s.to_name, '') || ' <' || coalesce(s.to_email, '') || '>') AS to_whom, j.active, true AS started
+        FROM career_agent.career_sequence_steps st JOIN career_agent.career_sequences s ON s.id = st.sequence_id
+        LEFT JOIN career_agent.career_outreach o ON o.id = s.outreach_id LEFT JOIN career_agent.career_jobs j ON j.id = o.job_id
+       WHERE s.user_id = ${id} AND NOT coalesce(s.is_test, false) AND NOT coalesce(s.dry_run, false) AND s.status = 'running'
+         AND st.status IN ('scheduled', 'sending') AND st.due_at IS NOT NULL
+       ORDER BY st.due_at LIMIT 40`);
+    const waiting = await q(sql`
+      SELECT (extract(epoch FROM o.campaign_slot) * 1000)::float8 AS at, 0 AS step, coalesce(j.company, '') AS company,
+             trim(coalesce(s.to_name, o.contact->>'name', '') || ' <' || coalesce(s.to_email, o.contact->>'email', '') || '>') AS to_whom, j.active, false AS started
+        FROM career_agent.career_outreach o JOIN career_agent.career_campaigns c ON c.id = o.campaign_id
+        LEFT JOIN career_agent.career_jobs j ON j.id = o.job_id LEFT JOIN career_agent.career_sequences s ON s.outreach_id = o.id
+       WHERE o.user_id = ${id} AND c.kind = 'stu' AND c.status = 'running' AND o.campaign_state IN ('free', 'held') AND o.campaign_slot IS NOT NULL
+       ORDER BY o.campaign_slot LIMIT 40`);
+    const sending = { campaign, inbox, credits, failed, days: sentDays, next: [...due, ...waiting] };
+    return { p, cand, calls, plan, grants, orders, counts, top, outreach, said, sending };
   });
 
   // FX-INR (3 Dec 2026): an order paid in another currency shows as paid with the rupees beside it; rupees count in INR.
@@ -402,6 +441,7 @@ export async function customerDetail(id: string): Promise<WireDetail | null> {
     })),
     said,
     picks: await picksOf(id),
+    sending: sendingView(detail.sending, Date.now()),
   };
 }
 

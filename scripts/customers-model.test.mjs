@@ -151,3 +151,61 @@ test("the server's activity source is the Stu one: auto-added outreach and an op
   const active = d.users.map((_, i) => activeThisWeek(activeDays([...(days.get(i)?.keys() ?? [])], istDay(now)), now));
   assert.deepEqual(active, [false, true, false, false]);
 });
+
+// SENDING (22 Dec 2026): one customer's sending at a glance. Every person and company here is made up.
+test("sendingView: today by IST, days newest first, totals, failed", async () => {
+  const { sendingView } = await import("../app/lib/customers/model.ts");
+  const now = Date.parse("2026-12-22T09:00:00Z"); // 14:30 IST, 22 Dec
+  const v = sendingView({
+    campaign: { status: "running", pause_reason: null, autopick: false },
+    inbox: { email: "a@example.com", failed_at: null, read_ok: true, checked: "1766390000000", first_per_day: "10" },
+    credits: "237", failed: "1",
+    days: [{ day: "2026-12-21", first: "6", follow: "1" }, { day: "2026-12-22", first: 9, follow: 0 }, { day: "2026-12-18", first: 1, follow: 0 }],
+    next: [],
+  }, now);
+  assert.deepEqual(v.days.map((d) => d.day), ["2026-12-22", "2026-12-21", "2026-12-18"]);
+  assert.deepEqual(v.today, { first: 9, follow: 0 });
+  assert.equal(v.sentAll, 17);
+  assert.equal(v.failed, 1);
+  assert.equal(v.credits, 237);
+  assert.deepEqual(v.campaign, { status: "running", pauseReason: null, autoAdd: false });
+  assert.equal(v.inbox?.ok, true);
+  assert.equal(v.inbox?.problem, null);
+  assert.equal(v.inbox?.perDay, 10);
+});
+
+test("sendingView: a failing inbox says why; no rows sent today is zero", async () => {
+  const { sendingView } = await import("../app/lib/customers/model.ts");
+  const now = Date.parse("2026-12-22T20:00:00Z"); // 01:30 IST, 23 Dec
+  const v = sendingView({ inbox: { email: "b@example.com", failed_at: "2026-12-20", read_ok: true, last_error: "", read_error: " 535 auth failed " }, days: [{ day: "2026-12-22", first: 3, follow: 1 }], next: [] }, now);
+  assert.equal(v.inbox?.ok, false);
+  assert.equal(v.inbox?.problem, "535 auth failed");
+  assert.deepEqual(v.today, { first: 0, follow: 0 });
+  assert.equal(v.campaign, null);
+  assert.equal(v.credits, null);
+  const r = sendingView({ inbox: { email: "c@example.com", read_ok: false }, days: [], next: [] }, now);
+  assert.equal(r.inbox?.problem, "The inbox failed");
+});
+
+test("sendingView: next emails by time, closed jobs and queued rows flagged, empty address trimmed, 40 at most", async () => {
+  const { sendingView } = await import("../app/lib/customers/model.ts");
+  const t0 = Date.parse("2026-12-22T10:00:00Z");
+  const v = sendingView({
+    days: [],
+    next: [
+      { at: t0 + 3_600_000, step: 0, company: "Beta Labs", to_whom: "Sam <sam@beta.example>", active: true, started: true },
+      { at: t0, step: 1, company: " Acme ", to_whom: "Ria <ria@acme.example>", active: false, started: true },
+      { at: t0 + 86_400_000, step: "0", company: "Gamma", to_whom: "<>", active: null, started: false },
+      { at: 0, step: 0, company: "No time", to_whom: "", active: true, started: true },
+    ],
+  }, t0);
+  assert.deepEqual(v.next.map((x) => x.company), ["Acme", "Beta Labs", "Gamma"]);
+  assert.equal(v.next[0].jobClosed, true);
+  assert.equal(v.next[0].step, 1);
+  assert.equal(v.next[1].jobClosed, false);
+  assert.equal(v.next[2].started, false);
+  assert.equal(v.next[2].jobClosed, false);
+  assert.equal(v.next[2].to, "");
+  const many = sendingView({ days: [], next: Array.from({ length: 60 }, (_, i) => ({ at: t0 + i, step: 0, company: `C${i}`, to_whom: "", active: true, started: true })) }, t0);
+  assert.equal(many.next.length, 40);
+});
