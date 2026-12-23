@@ -19,7 +19,7 @@ import { useAdminGuard } from "~/lib/auth-guard";
 import { type DeskState, fetchCustomer, fetchCustomers, saveDesk } from "~/lib/customers/client";
 import {
   type CustomersEnvelope, type ListFilters, PICK_LABEL, PICK_STATUSES, type PickStatus, type Sort, TAG_LABEL, type Tag, VIEWS, type View,
-  type WireCustomer, type WireDetail, type WirePick, ago, filterCustomers, fmtRupees, inView, lastActiveText, tagsOf, waLink,
+  type WireCustomer, type WireDetail, type WirePick, type WireSending, ago, filterCustomers, fmtRupees, inView, lastActiveText, tagsOf, waLink,
 } from "~/lib/customers/model";
 
 export function meta() {
@@ -310,6 +310,61 @@ function Section({ title, children, right }: { title: string; children: ReactNod
   );
 }
 
+// SENDING (22 Dec 2026, the owner: "a dashboard just for this user that someone else on my team can use to see what his
+// status is"): the campaign, its inbox, credits, what went out per day and every email due next. Times are IST.
+const fmtSlot = (ms: number) =>
+  new Date(ms).toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" });
+const fmtDay = (day: string) => new Date(`${day}T12:00:00+05:30`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
+
+function Sending({ s }: { s: WireSending }) {
+  const camp = s.campaign;
+  const live = camp?.status === "running";
+  const ib = s.inbox;
+  return (
+    <Section title="Sending" right={<span className="text-xs text-neutral-400">times in IST</span>}>
+      <div className="grid grid-cols-2 gap-3 rounded-xl border border-neutral-200 p-3 sm:grid-cols-3">
+        <Fact k="Campaign" v={camp ? <span className={live ? "font-semibold text-emerald-700" : "font-semibold text-amber-700"}>{live ? "Running" : camp.status || "Unknown"}{camp.pauseReason ? ` (${camp.pauseReason})` : ""}</span> : "No campaign"} />
+        <Fact k="Inbox" v={ib ? <span className={ib.ok ? "text-emerald-700" : "font-semibold text-red-700"}>{ib.ok ? "Healthy" : `Problem: ${ib.problem}`} <span className="text-neutral-500">· {ib.email}</span></span> : "Not connected"} />
+        <Fact k="Credits left" v={s.credits == null ? null : String(s.credits)} />
+        <Fact k="Sent today" v={`${s.today.first} first email${s.today.first === 1 ? "" : "s"}, ${s.today.follow} follow-up${s.today.follow === 1 ? "" : "s"}`} />
+        <Fact k="Sent in all" v={`${s.sentAll}${s.failed ? ` · ${s.failed} failed` : ""}`} />
+        <Fact k="Replies checked" v={ib?.repliesChecked ? fmtSlot(ib.repliesChecked) : "Not yet"} />
+      </div>
+      <div className="mt-3 grid gap-3 sm:grid-cols-[1fr_2fr]">
+        <div>
+          <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Sent by day</div>
+          {s.days.length ? (
+            <table className="w-full text-sm">
+              <thead><tr className="text-left text-xs text-neutral-400"><th className="py-1 font-medium">Day</th><th className="py-1 text-right font-medium">First</th><th className="py-1 text-right font-medium">Follow-ups</th></tr></thead>
+              <tbody>
+                {s.days.slice(0, 10).map((d) => (
+                  <tr key={d.day} className="border-t border-neutral-100"><td className="py-1">{fmtDay(d.day)}</td><td className="py-1 text-right tabular-nums">{d.first}</td><td className="py-1 text-right tabular-nums">{d.follow}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          ) : <p className="text-sm text-neutral-400">Nothing sent yet.</p>}
+        </div>
+        <div>
+          <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400">Up next ({s.next.length})</div>
+          {s.next.length ? (
+            <ul className="divide-y divide-neutral-100 rounded-xl border border-neutral-200">
+              {s.next.map((x, i) => (
+                <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-2 px-3 py-1.5 text-sm">
+                  <span><span className="font-semibold tabular-nums text-neutral-900">{fmtSlot(x.at)}</span> · {x.company || "Unknown company"} · {x.step === 0 ? "First email" : `Follow-up ${x.step}`}</span>
+                  <span className="text-xs text-neutral-500">
+                    {x.to}
+                    {x.jobClosed ? <span className="ml-1 font-semibold text-amber-700">{x.step === 0 ? "job closed, will not send" : "job closed"}</span> : !x.started ? <span className="ml-1 text-neutral-400">queued</span> : null}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="text-sm text-neutral-400">Nothing scheduled.</p>}
+        </div>
+      </div>
+    </Section>
+  );
+}
+
 function Fact({ k, v }: { k: string; v: ReactNode }) {
   const empty = v == null || v === "" || (Array.isArray(v) && !v.length);
   return (
@@ -400,6 +455,8 @@ function Panel({ id, summary, now, onClose, onDesk, onStar }: {
       ) : (
         <>
           <TeamDesk d={d} desk={desk} />
+
+          {d.sending && <Sending s={d.sending} />}
 
           <Section title="Companies already in their outreach" right={<span className="text-xs text-neutral-400">{d.outreach.length}</span>}>
             {d.outreach.length ? (
