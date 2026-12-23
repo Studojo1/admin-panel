@@ -87,7 +87,7 @@ export async function agentDetail(deps: AgentDeps, id: string, fullResume = fals
   const text = d.resume?.text ?? null;
   const resume = { ...d.resume, text: text && !fullResume && text.length > RESUME_CAP ? text.slice(0, RESUME_CAP) + " [cut; ask with full_resume for all of it]" : text };
   return withIsoTimes({ customer: listRow(d.c), wants: d.wants, profile: d.profile, resume, firstCall: d.call, calls: d.calls, plan: d.plan,
-    matches: d.matches, outreach: d.outreach, saidToStu: d.said, teamPicks: d.picks });
+    matches: d.matches, outreach: d.outreach, sending: d.sending ?? null, saidToStu: d.said, teamPicks: d.picks });
 }
 
 // ---------------------------------------------------------------- MCP (Streamable HTTP, stateless, JSON responses)
