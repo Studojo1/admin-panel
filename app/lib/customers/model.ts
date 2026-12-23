@@ -381,4 +381,57 @@ export interface WireDetail {
   outreach: { company: string; title: string; to: string; status: string; started: number | null; replied: number | null; tag: string | null; reply: string | null; sent: number }[];
   said: { at: number; via: "whatsapp" | "chat"; text: string; tone: Tone }[];
   picks: WirePick[];
+  /** SENDING: their campaign, inbox, credits, what went out and what goes next. Absent on an older server. */
+  sending?: WireSending;
+}
+
+// SENDING (22 Dec 2026, the owner: "a dashboard just for this user that someone else on my team can use to see what his
+// status is"): one customer's sending at a glance on their /customers page (?id=<user id>): the campaign and its inbox,
+// credits left, first emails and follow-ups sent per IST day, and every email due next with its time. Read only.
+
+export interface WireSending {
+  campaign: { status: string; pauseReason: string | null; autoAdd: boolean } | null;
+  inbox: { email: string; ok: boolean; problem: string | null; repliesChecked: number | null; perDay: number | null } | null;
+  credits: number | null;
+  today: { first: number; follow: number };
+  sentAll: number;
+  failed: number;
+  days: { day: string; first: number; follow: number }[];
+  next: { at: number; company: string; to: string; step: number; started: boolean; jobClosed: boolean }[];
+}
+
+export interface SendingRows {
+  campaign?: { status?: string | null; pause_reason?: string | null; autopick?: boolean | null } | null;
+  inbox?: { email?: string | null; failed_at?: unknown; last_error?: string | null; read_ok?: boolean | null; read_error?: string | null; replies_error?: string | null; checked?: number | string | null; first_per_day?: number | string | null } | null;
+  credits?: number | string | null;
+  failed?: number | string | null;
+  days: { day: string; first: number | string; follow: number | string }[];
+  next: { at: number | string; step: number | string; company?: string | null; to_whom?: string | null; active?: boolean | null; started?: boolean | null }[];
+}
+
+const n0 = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const nOrNull = (v: unknown): number | null => (v == null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+
+/** The sending rows shaped for the page: newest day first, next emails by time (40 at most), today by IST. Pure. */
+export function sendingView(r: SendingRows, now: number): WireSending {
+  const days = r.days.map((d) => ({ day: String(d.day), first: n0(d.first), follow: n0(d.follow) })).sort((a, b) => (a.day < b.day ? 1 : -1));
+  const t = days.find((d) => d.day === istDay(now));
+  const ib = r.inbox ?? null;
+  const broken = !!ib && (ib.failed_at != null || ib.read_ok === false);
+  const problem = broken ? [ib?.last_error, ib?.read_error, ib?.replies_error].map((x) => (x ?? "").trim()).find(Boolean) || "The inbox failed" : null;
+  const next = r.next
+    .map((x) => ({ at: n0(x.at), step: n0(x.step), company: (x.company ?? "").trim(), to: (x.to_whom ?? "").replace(/\s*<>$/, "").trim(), started: x.started !== false, jobClosed: x.active === false }))
+    .filter((x) => x.at > 0)
+    .sort((a, b) => a.at - b.at)
+    .slice(0, 40);
+  return {
+    campaign: r.campaign ? { status: String(r.campaign.status ?? ""), pauseReason: r.campaign.pause_reason ?? null, autoAdd: r.campaign.autopick === true } : null,
+    inbox: ib ? { email: String(ib.email ?? ""), ok: !broken, problem, repliesChecked: nOrNull(ib.checked), perDay: nOrNull(ib.first_per_day) } : null,
+    credits: nOrNull(r.credits),
+    today: { first: t?.first ?? 0, follow: t?.follow ?? 0 },
+    sentAll: days.reduce((s, d) => s + d.first + d.follow, 0),
+    failed: n0(r.failed),
+    days,
+    next,
+  };
 }
